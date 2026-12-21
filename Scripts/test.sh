@@ -10,3 +10,5 @@ swiftc Sources/{CodeEditorTextView,DictationDraft,DictationEditor}.swift Tests/L
 build/test-editor
 swiftc -D KOETANE_UPDATE_TESTS Sources/AppUpdates.swift Tests/UpdateTests.swift -o build/test-updates
 build/test-updates
+swiftc Sources/{AudioDevices,Strings}.swift Tests/MicrophonePreparationTests.swift -o build/test-microphones
+build/test-microphones

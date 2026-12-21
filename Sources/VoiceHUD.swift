@@ -8,6 +8,10 @@ final class VoiceHUD: NSObject, ThemeObserver {
     private let settings = RecordingButton(symbol: "gearshape", label: L("設定を開く", "Open Settings"))
     private let cancel = RecordingButton(title: RecordingBarItem.cancelTitle)
     private let microphone = RecordingPicker()
+    private let closeError = RecordingButton(title: "")
+    private let retryInput = RecordingButton(title: "")
+    private let defaultInput = RecordingButton(title: "")
+    var onRetry: ((Bool) -> Void)?
     private let aiPicker = RecordingPicker()
     private var aiChoices: [AIChoice] = []
     private var hasAIChoices = false
@@ -116,6 +120,14 @@ final class VoiceHUD: NSObject, ThemeObserver {
         for view in [micIcon, wave, status, elapsed, scroll, settings, cancel, microphone, speaker, aiPicker] {
             root.addSubview(view)
         }
+        for button in [closeError, retryInput, defaultInput] {
+            button.target = self
+            button.isHidden = true
+            root.addSubview(button)
+        }
+        closeError.action = #selector(dismissError)
+        retryInput.action = #selector(retryRecording)
+        defaultInput.action = #selector(useDefaultInput)
         root.addSubview(processing)
         status.lineBreakMode = .byTruncatingTail
         Style.observe(self)
@@ -141,6 +153,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
 
     func show(mode: VoicePreviewMode, items: Set<RecordingBarItem> = Set(RecordingBarItem.allCases)) {
         processing.stop()
+        for button in [closeError, retryInput, defaultInput] { button.isHidden = true }
         self.mode = mode
         barItems = items
         insertionIndex = nil
@@ -151,7 +164,9 @@ final class VoiceHUD: NSObject, ThemeObserver {
         status.stringValue = L("準備中", "Preparing…")
         lastSecond = 0
         elapsed.stringValue = "0:00"
-        micIcon.isEnabled = false
+        micIcon.isEnabled = true
+        micIcon.toolTip = L("準備を取り消す", "Cancel preparation")
+        micIcon.setAccessibilityLabel(micIcon.toolTip)
         wave.reset()
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
@@ -240,6 +255,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
     func showRecording(microphoneUID: String) {
         showingControls = true
         micIcon.isEnabled = true
+        micIcon.toolTip = L("録音を停止", "Stop recording")
+        micIcon.setAccessibilityLabel(micIcon.toolTip)
         layoutRecordingControls()
         let devices = AudioDevices.inputs()
         let names = [L("標準マイク", "Default mic")] + devices.map(\.name)
@@ -454,7 +471,9 @@ final class VoiceHUD: NSObject, ThemeObserver {
     }
     func setStatus(_ text: String) {
         status.stringValue = text
-        micIcon.isEnabled = false
+        micIcon.isEnabled = true
+        micIcon.toolTip = L("準備を取り消す", "Cancel preparation")
+        micIcon.setAccessibilityLabel(micIcon.toolTip)
         wave.reset()
     }
     func hide() {
@@ -464,7 +483,33 @@ final class VoiceHUD: NSObject, ThemeObserver {
         currentText = ""
         preview.string = ""
     }
-    @objc private func stopRecording() { onStop?() }
+    func showFailure(_ message: String, offerDefault: Bool) {
+        show(mode: .three)
+        update(text: message)
+        micIcon.isHidden = true
+        status.isHidden = true
+        closeError.title = L("閉じる", "Close")
+        retryInput.title = L("再試行", "Retry")
+        defaultInput.title = L("標準マイクで開始", "Use default mic")
+        defaultInput.toolTip = L("録音が始まったら標準マイクを次回からも使います。",
+                                 "Remember the default mic once recording starts.")
+        let actions: [(RecordingButton, CGFloat)] = [(settings, 28), (retryInput, 68), (defaultInput, 122)]
+        var right = panel.frame.width - 14
+        for (button, width) in actions where button !== defaultInput || offerDefault {
+            button.isHidden = false
+            button.frame = NSRect(x: right - width, y: 8, width: width, height: 28)
+            right -= width + 6
+        }
+        closeError.frame = NSRect(x: 14, y: 8, width: 66, height: 28)
+        closeError.isHidden = false
+    }
+
+    @objc private func dismissError() { hide() }
+    @objc private func retryRecording() { onRetry?(false) }
+    @objc private func useDefaultInput() { onRetry?(true) }
+    @objc private func stopRecording() {
+        if showingControls { onStop?() } else { onCancel?() }
+    }
 }
 
 private final class VoiceWaveform: NSView {

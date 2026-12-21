@@ -61,10 +61,59 @@ enum AudioDevices {
               let unit = node.audioUnit else {
             throw NSError(domain: "VoiceInput", code: 2, userInfo: [NSLocalizedDescriptionKey: L("選択したマイクに接続できません。", "Cannot connect to the selected microphone.")])
         }
+        // 現在の入力と一致する場合はデバイスを再設定しない。
+        var current = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        if AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                                kAudioUnitScope_Global, 0, &current, &size) == noErr, current == id {
+            return
+        }
         let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
                                           kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
         guard status == noErr else {
-            throw NSError(domain: "VoiceInput", code: Int(status), userInfo: [NSLocalizedDescriptionKey: L("マイクを切り替えられませんでした。", "Could not switch microphones.")])
+            throw NSError(domain: "CoreAudio", code: Int(status), userInfo: [NSLocalizedDescriptionKey: L("マイクを切り替えられませんでした。", "Could not switch microphones.")])
         }
+    }
+}
+
+/// デバイスの応答待ちで録音バーを止めない。取消後や期限を過ぎた結果は採用しない。
+@MainActor
+final class MicrophonePreparation {
+    private var pending: UUID?
+    typealias Open = (String) throws -> AVAudioEngine
+
+    func cancel() { pending = nil }
+
+    func begin(_ uid: String, timeout: TimeInterval = 8, open: @escaping Open = AudioDevices.prepare,
+               completion: @escaping (Result<AVAudioEngine, Error>) -> Void) {
+        let id = UUID()
+        pending = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self, self.pending == id else { return }
+            self.pending = nil
+            let message = L("マイクが応答しません。", "The microphone is not responding.")
+            completion(.failure(NSError(domain: "VoiceInput", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try open(uid) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pending == id else { return }
+                self.pending = nil
+                completion(result)
+            }
+        }
+    }
+}
+
+extension AudioDevices {
+    static func prepare(_ uid: String) throws -> AVAudioEngine {
+        let candidate = AVAudioEngine()
+        let input = candidate.inputNode
+        try select(uid, on: input)
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            throw NSError(domain: "VoiceInput", code: 4, userInfo: [NSLocalizedDescriptionKey: L("マイクから音声を取得できません。", "No audio from the selected microphone.")])
+        }
+        return candidate
     }
 }

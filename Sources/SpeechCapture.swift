@@ -200,7 +200,10 @@ struct VoiceTranscript {
 }
 
 final class SpeechCapture {
-    private var engine = AVAudioEngine()
+    private var engine: AVAudioEngine
+
+    init(input: AVAudioEngine) { engine = input }
+
     private var sink = VoiceAudioSink()
     private var recognizer: SFSpeechRecognizer?
     private var task: SFSpeechRecognitionTask?
@@ -245,7 +248,7 @@ final class SpeechCapture {
         }
     }
 
-    func start(model: VoiceModel, microphone: String, vocabulary: [String],
+    func start(model: VoiceModel, vocabulary: [String],
                onText: @escaping (String) -> Void, onProcessing: @escaping () -> Void,
                onFinish: @escaping (String, String?) -> Void) throws {
         if model.usesAppleSpeech {
@@ -263,7 +266,6 @@ final class SpeechCapture {
         active = true
         finishing = false
         do {
-            try prepareInput(engine, uid: microphone)
             #if KOETANE_HAAS
             if model == .haasJapanese {
                 guard HaasEngine.isInstalled else {
@@ -299,15 +301,6 @@ final class SpeechCapture {
     }
     #endif
 
-    private func prepareInput(_ candidate: AVAudioEngine, uid: String) throws {
-        let input = candidate.inputNode
-        try AudioDevices.select(uid, on: input)
-        let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-            throw NSError(domain: "VoiceInput", code: 4, userInfo: [NSLocalizedDescriptionKey: L("マイクから音声を取得できません。", "No audio from the selected microphone.")])
-        }
-    }
-
     private func startInput() throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -338,10 +331,8 @@ final class SpeechCapture {
         sink.finish()
     }
 
-    func switchMicrophone(to uid: String) throws {
+    func switchMicrophone(to next: AVAudioEngine) throws {
         guard active, !finishing else { return }
-        let next = AVAudioEngine()
-        try prepareInput(next, uid: uid)
         let previous = engine
         // 切り替え前のタスクを破棄せず、新しいマイクの音声は別の要求で受ける。
         detachInput()

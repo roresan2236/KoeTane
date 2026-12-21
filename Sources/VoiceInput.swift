@@ -8,7 +8,7 @@ final class VoiceInput: NSObject {
     let store = VoiceStore()
     private enum State {
         case idle, authorizing, recording, finishing
-        var canCancel: Bool { self == .recording }
+        var canCancel: Bool { self == .recording || self == .authorizing }
     }
     var isBusy: Bool { state != .idle }
     var onIdle: (() -> Void)?
@@ -48,13 +48,21 @@ final class VoiceInput: NSObject {
     private var hotKeys: [ShortcutAction: UInt32] = [:]
     private var gesture = VoiceShortcut.Gesture()
     private var capturingShortcut = false
-    private var toastID = UUID()
+    private var sessionID = UUID()
+    private let inputPreparation = MicrophonePreparation()
     var onOpenSettings: (() -> Void)?
     private var draft: DictationDraft?
     private var failedShortcut = false
 
     func start() {
-        hud.onSettings = { [weak self] in self?.openSettings() }
+        hud.onSettings = { [weak self] in
+            if self?.state == .idle { self?.hud.hide() }
+            self?.openSettings()
+        }
+        hud.onRetry = { [weak self] useDefault in
+            guard let self, self.state == .idle else { return }
+            self.beginRecording(useDefault: useDefault)
+        }
         hud.onStop = { [weak self] in self?.toggleRecording() }
         hud.onCancel = { [weak self] in self?.cancelRecording() }
         hud.onAISelection = { AICorrection.shared.select($0) }
@@ -259,7 +267,7 @@ final class VoiceInput: NSObject {
             #if KOETANE_HAAS
             HaasEngine.shared.prepare(for: settings.liveModel)
             #endif
-            if state.canCancel || state == .authorizing {
+            if state.canCancel {
                 hud.cancelShortcut = settings.cancelShortcut
                 hud.setLayout(mode: settings.transcriptMode, items: settings.barItems)
                 if state == .recording { scheduleMeter(for: settings.barItems) }
@@ -290,17 +298,20 @@ final class VoiceInput: NSObject {
             guard !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
             beginRecording()
         case .recording: endRecording()
-        case .authorizing, .finishing: break
+        case .authorizing: cancelRecording()
+        case .finishing: break
         }
     }
 
-    private func beginRecording() {
+    private func beginRecording(useDefault: Bool = false) {
         workspace?.preferences.dismissPermissionGuide()
-        toastID = UUID()
+        let id = UUID()
+        sessionID = id
         recordedDuration = 0
         menuItem.button?.toolTip = nil
         target = NSWorkspace.shared.frontmostApplication
         recordingSettings = store.settings
+        if useDefault { recordingSettings.microphoneUID = "" }
         draft = nil
         recordingModel = recordingSettings.liveModel
         state = .authorizing
@@ -309,14 +320,20 @@ final class VoiceInput: NSObject {
         hud.setStatus(L("マイクの準備中", "Preparing microphone…"))
         updateState()
         SpeechCapture.authorize(model: recordingModel) { [weak self] error in
-            guard let self, self.state == .authorizing else { return }
+            guard let self, self.state == .authorizing, self.sessionID == id else { return }
             if let error { self.fail(error); return }
-            self.startCapture()
+            self.inputPreparation.begin(self.recordingSettings.microphoneUID) { [weak self] result in
+                guard let self, self.state == .authorizing, self.sessionID == id else { return }
+                switch result {
+                case .success(let input): self.startCapture(input: input, rememberDefault: useDefault)
+                case .failure(let error): self.inputFailed(error)
+                }
+            }
         }
     }
 
-    private func startCapture() {
-        let engine = SpeechCapture()
+    private func startCapture(input: AVAudioEngine, rememberDefault: Bool) {
+        let engine = SpeechCapture(input: input)
         capture = engine
         do {
             try store.reloadDictionary()
@@ -325,7 +342,6 @@ final class VoiceInput: NSObject {
             let mute = store.settings.muteSpeakersDuringRecording == true
             speaker.begin(mute: mute)
             try engine.start(model: recordingModel,
-                             microphone: recordingSettings.microphoneUID,
                              vocabulary: recordingSettings.replacementsEnabled ? store.vocabulary : [], onText: { [weak self] text in
                 guard let self, self.state == .recording else { return }
                 self.hud.recognize(text)
@@ -337,12 +353,23 @@ final class VoiceInput: NSObject {
             })
             startedAt = Date()
             state = .recording
+            if rememberDefault {
+                var settings = store.settings
+                settings.microphoneUID = ""
+                saveRecordingPreferences(settings)
+            }
             if !mute { play(recordingSettings.startSound) }
             refreshAIChoices()
             refreshRecordingControls()
             scheduleMeter(for: store.settings.barItems)
             updateState()
-        } catch { fail(error.localizedDescription) }
+        } catch { inputFailed(error) }
+    }
+
+    private func inputFailed(_ error: Error) {
+        let canUseDefault = !recordingSettings.microphoneUID.isEmpty && (error as NSError).code != 3
+        log(name, "input start failed (code \((error as NSError).code))")
+        fail(error.localizedDescription, offerDefault: canUseDefault)
     }
 
     private func scheduleMeter(for items: Set<RecordingBarItem>) {
@@ -396,17 +423,22 @@ final class VoiceInput: NSObject {
     }
 
     private func changeMicrophone(_ uid: String) {
-        guard state == .recording, uid != recordingSettings.microphoneUID else { return }
-        do {
-            try capture?.switchMicrophone(to: uid)
-            recordingSettings.microphoneUID = uid
-            var settings = store.settings
-            settings.microphoneUID = uid
-            saveRecordingPreferences(settings)
-        } catch {
-            refreshRecordingControls()
-            if state == .recording { hud.showMicrophoneError() }
-            menuItem.button?.toolTip = error.localizedDescription
+        guard state == .recording, let capture else { return }
+        inputPreparation.cancel()
+        guard uid != recordingSettings.microphoneUID else { return }
+        inputPreparation.begin(uid) { [weak self, weak capture] result in
+            guard let self, let capture, self.state == .recording, self.capture === capture else { return }
+            do {
+                try capture.switchMicrophone(to: result.get())
+                self.recordingSettings.microphoneUID = uid
+                var settings = self.store.settings
+                settings.microphoneUID = uid
+                self.saveRecordingPreferences(settings)
+            } catch {
+                self.refreshRecordingControls()
+                if self.state == .recording { self.hud.showMicrophoneError() }
+                self.menuItem.button?.toolTip = error.localizedDescription
+            }
         }
     }
 
@@ -419,6 +451,7 @@ final class VoiceInput: NSObject {
     }
 
     func prepareForTermination() {
+        inputPreparation.cancel()
         correctionTask?.cancel()
         capture?.cancel()
         speaker.end()
@@ -427,6 +460,7 @@ final class VoiceInput: NSObject {
 
     private func cancelRecording() {
         guard state.canCancel else { return }
+        inputPreparation.cancel()
         state = .idle
         draft = nil
         pendingAI = nil
@@ -449,6 +483,7 @@ final class VoiceInput: NSObject {
 
     private func beginFinishing() {
         guard state == .recording else { return }
+        inputPreparation.cancel()
         draft = hud.finishEditing()
         if draft == nil { target = NSWorkspace.shared.frontmostApplication }
         pendingAI = hud.selectedAI
@@ -525,7 +560,8 @@ final class VoiceInput: NSObject {
         return KeySender.sendCommandV(to: target.processIdentifier)
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, offerDefault: Bool = false) {
+        inputPreparation.cancel()
         timer?.invalidate()
         timer = nil
         capture?.cancel()
@@ -535,19 +571,11 @@ final class VoiceInput: NSObject {
         updateState()
         hud.hide()
         menuItem.button?.toolTip = message
-        if recordedDuration == 0 { showToast(message, text: "") }
-        log(name, "recording could not finish")
-    }
-
-    private func showToast(_ message: String, text: String) {
-        guard state == .idle else { return }
-        let token = UUID()
-        toastID = token
-        hud.show(mode: .three)
-        hud.update(text: text.isEmpty ? message : text)
-        hud.setStatus(text.isEmpty ? L("音声入力", "Dictation") : message)
-        DispatchQueue.main.asyncAfter(deadline: .now() + (text.isEmpty ? 5 : 2)) { [weak self] in
-            guard let self, self.toastID == token, self.state == .idle else { return }
+        guard recordedDuration == 0 else { return }
+        hud.showFailure(message, offerDefault: offerDefault)
+        let id = sessionID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.sessionID == id, self.state == .idle else { return }
             self.hud.hide()
         }
     }
@@ -569,7 +597,7 @@ final class VoiceInput: NSObject {
         switch state {
         case .idle: title = L("録音開始", "Start Recording"); active = true
         case .recording: title = L("録音停止", "Stop Recording"); active = true
-        case .authorizing: title = L("準備中", "Preparing…"); active = false
+        case .authorizing: title = L("録音の準備を取り消す", "Cancel preparation"); active = true
         case .finishing:
             title = pendingAI?.correctionTitle ?? L("文字起こし中", "Transcribing…")
             active = false
