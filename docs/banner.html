@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>KoeTane — 声を、作品のタネに。</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #0b1322 }
+main {
+  position: relative; isolation: isolate; overflow: hidden;
+  width: 1600px; height: 536px; color: #f8fffe;
+  display: grid; place-content: center; justify-items: center; gap: 18px;
+  font-family: "Helvetica Neue", "Hiragino Sans", sans-serif;
+  background: radial-gradient(ellipse at 50% -40%, #1c4a50, transparent 62%),
+              radial-gradient(ellipse at bottom right, #192c4c, transparent 55%),
+              linear-gradient(125deg, #0b1e29, #0a1120 62%);
+}
+main::before {
+  content: ""; position: absolute; inset: 0; z-index: -2;
+  background: radial-gradient(#a4fce521 1.2px, transparent 1.5px) 0 0 / 24px 24px;
+  mask-image: linear-gradient(90deg, black, transparent 37% 63%, black);
+}
+header { display: flex; align-items: center; gap: 20px; padding-right: 16px }
+img { width: 166px; filter: drop-shadow(0 12px 18px #030c184d) }
+strong {
+  display: flex; align-items: center; gap: 18px; margin: 20px auto 0;
+  font-size: 32px; letter-spacing: .025em; color: #092236; padding: 21px 42px;
+  background: linear-gradient(110deg, #8bf7ce, #8ce6ef); border-radius: 60px;
+  box-shadow: 0 8px 38px #64f5c326;
+}
+svg { stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; fill: none }
+h1 { margin: 0; font-size: 115px; line-height: 1; letter-spacing: -5px }
+p { font-weight: 600; margin: 0; padding-left: 0.55em; font-size: 40px; letter-spacing: .14em; color: #98f3d7 }
+aside { position: absolute; inset: 0; z-index: -1; display: flex; justify-content: space-between }
+section { display: flex; align-items: center; gap: 8px; transform: translateX(-6px) }
+section:last-child { transform: rotate(180deg) translateX(-6px) }
+i { width: 6px; border-radius: 8px; background: linear-gradient(#8effd0, #6fcef4); box-shadow: 0 0 20px #63ffce25 }
+</style>
+<main>
+  <header><img src="icon.png" alt=""><h1>KoeTane</h1></header>
+  <p>声を、作品のタネに。</p>
+  <strong>
+    <svg viewBox="0 0 28 28" width="36" height="36" aria-hidden="true">
+      <path d="M14 3v15m-6-6 6 6 6-6 M4 18v6h20v-6"/>
+    </svg>
+    Mac版をダウンロード
+  </strong>
+  <aside aria-hidden="true"></aside>
+</main>
+<script>
+const heights = [38, 64, 116, 78, 50, 26, 18, 40, 74, 130, 188, 258, 206, 128, 78, 46, 66, 110, 162, 116, 64, 36, 20, 12, 18, 42, 60, 34, 16, 9, 6, 6]
+const wave = document.createElement('section')
+heights.forEach((height, index) => {
+  const bar = document.createElement('i')
+  bar.style.height = height + 'px'
+  bar.style.opacity = 0.16 + 0.72 * Math.sin(index / heights.length * Math.PI)
+  wave.append(bar)
+})
+document.querySelector('aside').append(wave, wave.cloneNode(true))
+</script>
+</html>
