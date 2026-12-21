@@ -7,4 +7,4 @@ https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML/tree/d94a9ea278fe0
 
 Swift SDK
 https://github.com/third-intelligence/Haas-ASR/tree/e8764a8b01a3db66b1260eb43b424c3a3536828a/ondevice/coreml
-KoeTane adds macOS availability checks in the Swift SDK.
+KoeTane adds macOS availability checks and limits cache validation to the current model.

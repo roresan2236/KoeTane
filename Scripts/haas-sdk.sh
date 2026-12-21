@@ -35,6 +35,20 @@ sed -i '' '/^        configuration.functionName = function$/i\
         // Modified by KoeTane to guard macOS 15 APIs.\
         guard #available(macOS 15, *) else { throw HaasError.unsupported("Haas requires macOS 15") }
 ' "$stage/$sources/ModelStore.swift"
+# 他のアプリやテストが使ったモデルの場所を調べると、書類フォルダなどの
+# アクセス許可を待って起動時の読み込みが止まる。現在のモデルだけを管理する。
+store="$stage/$sources/ModelStore.swift"
+sed -i '' '
+  s|appendingPathComponent("HaasCoreML",|appendingPathComponent("io.github.roresan2236.KoeTane/HaasCoreML",|
+  s/removeStaleEntries(in: root)/removeStaleEntries(in: root, for: package, currentStamp: stamp)/
+  s/removeStaleEntries(in root: URL)/removeStaleEntries(in root: URL, for package: URL, currentStamp: String)/
+  /let package = URL(fileURLWithPath: String(stamp/c\
+            // Modified by KoeTane: never probe paths from other model installations.
+  /if !fm.fileExists.*sourceStamp(of: package)/c\
+            if stamp[..<bar] == package.standardizedFileURL.path && stamp != currentStamp {
+' "$store"
+grep -Fq 'io.github.roresan2236.KoeTane/HaasCoreML' "$store"
+grep -Fq 'stamp[..<bar] == package.standardizedFileURL.path && stamp != currentStamp' "$store"
 sed -i '' '/^    case \.float16:$/a\
         // Modified by KoeTane to guard macOS 15 APIs.\
         guard #available(macOS 15, *) else { return }
@@ -51,6 +65,7 @@ cat >> "$stage/LICENSE" <<EOF
 HaasCoreML
 https://github.com/third-intelligence/Haas-ASR/tree/$revision/ondevice/coreml
 KoeTane adds macOS 15 availability checks in ModelStore.swift, Encoder.swift and Tokenizer.swift.
+ModelStore.swift uses a dedicated cache and only checks the current model for changes.
 EOF
 swiftc -target arm64-apple-macos14.0 -swift-version 5 -O -whole-module-optimization \
   -Xcc -DACCELERATE_NEW_LAPACK -parse-as-library -module-name HaasCoreML \
