@@ -53,10 +53,10 @@ enum ChatGPTLogin {
     }
 
     // 同一接続の更新は呼び出し側で直列化し、updated を保存してから API を呼ぶ。
-    static func credentials(_ saved: Data) async throws -> (token: String, updated: Data?) {
+    static func credentials(_ saved: Data) async throws -> (token: String, updated: Data?, expires: Date) {
         let current = try JSONDecoder().decode(Session.self, from: saved)
         guard hasPermission(current.scope) else { throw Failure.denied }
-        if current.expires.timeIntervalSinceNow > 90 { return (current.access, nil) }
+        if current.expires.timeIntervalSinceNow > 90 { return (current.access, nil, current.expires) }
         let tokens = try await exchange(["grant_type": "refresh_token", "client_id": current.clientID,
                                          "refresh_token": current.refresh, "resource": resource])
         let scope = tokens.scope ?? current.scope
@@ -69,7 +69,7 @@ enum ChatGPTLogin {
         let next = Session(clientID: current.clientID, subject: current.subject, idToken: tokens.id_token ?? current.idToken,
                            access: tokens.access_token, refresh: refresh, scope: scope,
                            expires: Date().addingTimeInterval(tokens.expires_in))
-        return (next.access, try JSONEncoder().encode(next))
+        return (next.access, try JSONEncoder().encode(next), next.expires)
     }
 
     static func revoke(_ saved: Data) async -> Bool {

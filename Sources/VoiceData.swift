@@ -1,9 +1,15 @@
 import AppKit
 import Foundation
+import CryptoKit
 
 enum VoiceFiles {
+    #if KOETANE_STORE_TESTS
+    static let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("KoeTane-tests-" + UUID().uuidString, isDirectory: true)
+    #else
     static let directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/KoeTane", isDirectory: true)
+    #endif
     static let history = directory.appendingPathComponent("VoiceHistory.json")
     static let dictionary = directory.appendingPathComponent("VoiceDictionary.json")
     static let settings = directory.appendingPathComponent("VoiceSettings.json")
@@ -12,7 +18,8 @@ enum VoiceFiles {
         try JSONDecoder().decode(type, from: Data(contentsOf: url))
     }
 
-    static func write<T: Encodable>(_ value: T, to url: URL) throws {
+    @discardableResult
+    static func write<T: Encodable>(_ value: T, to url: URL) throws -> Data {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
@@ -26,6 +33,7 @@ enum VoiceFiles {
             guard rename(temporary.path, url.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            return data
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             throw error
@@ -92,6 +100,14 @@ struct VoiceShortcut: Codable, Equatable {
 enum VoicePreviewMode: String, Codable, CaseIterable {
     case hidden, single, three, full
 
+    var lineLimit: Int? {
+        switch self {
+        case .single: return 1
+        case .three: return 3
+        case .hidden, .full: return nil
+        }
+    }
+
     var title: String {
         switch self {
         case .hidden: return L("非表示", "Hidden")
@@ -103,8 +119,8 @@ enum VoicePreviewMode: String, Codable, CaseIterable {
 }
 
 struct VoiceSettings: Codable {
-    // 既存の設定ファイルに表示方法がなければ3行で表示する。
-    var previewMode: VoicePreviewMode?
+    var previewMode: VoicePreviewMode? = .full
+    var transcriptMode: VoicePreviewMode { previewMode ?? .full }
     private var hiddenBarItems: [String]?
     var barItems: Set<RecordingBarItem> {
         get {
@@ -147,7 +163,7 @@ struct VoiceSettings: Codable {
         return nil
     }
     var microphoneUID = ""
-    var model = VoiceModel.appleJapanese.rawValue
+    var model = VoiceModel.defaultJapanese.rawValue
     var lastAppleModel: String?
     var startSound = "Tink"
     var stopSound = "Pop"
@@ -159,6 +175,9 @@ struct VoiceSettings: Codable {
     var replacementsEnabled = true
 
     var liveModel: VoiceModel {
+        #if KOETANE_HAAS
+        if model == VoiceModel.haasJapanese.rawValue && !HaasEngine.isInstalled { return .appleJapanese }
+        #endif
         if let selected = VoiceModel(rawValue: model) { return selected }
         switch model {
         case "whisper-en": return .appleEnglish
@@ -167,8 +186,8 @@ struct VoiceSettings: Codable {
         }
     }
 
-    mutating func selectLiveModel(_ apple: VoiceModel) {
-        model = apple.rawValue
+    mutating func selectLiveModel(_ selected: VoiceModel) {
+        model = selected.rawValue
         lastAppleModel = nil
     }
 }
@@ -225,6 +244,9 @@ final class VoiceStore {
     }
     private(set) var storageError: String?
     private var historyReadError: Error?
+    private var historyDigest: SHA256.Digest?
+    private var dictionaryData: Data?
+    private(set) var vocabulary: [String] = []
 
     init() {
         settings = (try? VoiceFiles.read(VoiceSettings.self, from: VoiceFiles.settings)) ?? VoiceSettings()
@@ -233,7 +255,9 @@ final class VoiceStore {
         let cancel = settings.cancelShortcut
         settings.cancelShortcut = cancel
         do {
-            records = try Self.readHistory()
+            let data = try Self.historyData()
+            records = try Self.decodeHistory(data)
+            historyDigest = SHA256.hash(data: data)
         } catch {
             historyReadError = error
             storageError = error.localizedDescription
@@ -250,15 +274,24 @@ final class VoiceStore {
     }
 
     func reloadDictionary() throws {
-        replacements = try VoiceFiles.read([VoiceReplacement].self, from: VoiceFiles.dictionary)
+        let data = try Data(contentsOf: VoiceFiles.dictionary)
+        guard data != dictionaryData else { return }
+        let entries = try JSONDecoder().decode([VoiceReplacement].self, from: data)
+        updateDictionary(entries, data: data)
+    }
+
+    private func updateDictionary(_ entries: [VoiceReplacement], data: Data) {
+        dictionaryData = data
+        replacements = entries
+        vocabulary = Array(entries.lazy.map(\.replacement).filter { !$0.isEmpty }.prefix(100))
     }
 
     func saveDictionary(_ entries: [VoiceReplacement]) throws {
         guard entries.allSatisfy({ !$0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             throw NSError(domain: "VoiceInput", code: 1, userInfo: [NSLocalizedDescriptionKey: L("置換元を入力してください。", "Enter the text to replace.")])
         }
-        try VoiceFiles.write(entries, to: VoiceFiles.dictionary)
-        replacements = entries
+        let data = try VoiceFiles.write(entries, to: VoiceFiles.dictionary)
+        updateDictionary(entries, data: data)
         notify()
     }
 
@@ -285,19 +318,29 @@ final class VoiceStore {
         return Array(newestFirst.prefix(limit))
     }
 
-    private static func readHistory() throws -> [VoiceRecord] {
-        do {
-            let saved = try VoiceFiles.read([VoiceRecord].self, from: VoiceFiles.history)
-            return limitedHistory(saved, limit: nil)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return []
-        }
+    private static func historyData() throws -> Data {
+        do { return try Data(contentsOf: VoiceFiles.history) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return Data("[]".utf8) }
+    }
+
+    private static func decodeHistory(_ data: Data) throws -> [VoiceRecord] {
+        let saved = try JSONDecoder().decode([VoiceRecord].self, from: data)
+        return limitedHistory(saved, limit: nil)
+    }
+
+    private func saveHistory(_ entries: [VoiceRecord]) throws {
+        let data = try VoiceFiles.write(entries, to: VoiceFiles.history)
+        historyDigest = SHA256.hash(data: data)
     }
 
     // 起動後に破損・変更された履歴を古い内容で上書きしない。
     private func checkHistory() throws {
         if let historyReadError { throw historyReadError }
-        guard try Self.readHistory() == records else {
+        // 保存時と同じ内容なら、全件のデコードと並べ替えを省く。
+        let data = try Self.historyData()
+        let digest = SHA256.hash(data: data)
+        if historyDigest == digest { return }
+        guard try Self.decodeHistory(data) == records else {
             throw NSError(domain: "VoiceInput", code: 2, userInfo: [NSLocalizedDescriptionKey:
                 L("KoeTane を再起動して変更された履歴を確認してください。",
                   "History changed on disk. Restart KoeTane to review it.")])
@@ -317,7 +360,7 @@ final class VoiceStore {
         try VoiceFiles.write(next, to: VoiceFiles.settings)
         if retained.count < records.count {
             do {
-                try VoiceFiles.write(retained, to: VoiceFiles.history)
+                try saveHistory(retained)
             } catch {
                 let historyError = error
                 do {
@@ -340,8 +383,13 @@ final class VoiceStore {
     func add(_ record: VoiceRecord) {
         do {
             try checkHistory()
-            let retained = Self.limitedHistory([record] + records, limit: settings.historyLimit)
-            try VoiceFiles.write(retained, to: VoiceFiles.history)
+            var retained = records
+            let index = retained.firstIndex { $0.date <= record.date } ?? retained.endIndex
+            retained.insert(record, at: index)
+            if let limit = settings.historyLimit, limit > 0, retained.count > limit {
+                retained.removeLast(retained.count - limit)
+            }
+            try saveHistory(retained)
             records = retained
             storageError = nil
         } catch { storageError = error.localizedDescription }
@@ -350,17 +398,18 @@ final class VoiceStore {
 
     func clearHistory() throws {
         try checkHistory()
-        try VoiceFiles.write([VoiceRecord](), to: VoiceFiles.history)
+        try saveHistory([])
         records = []
         storageError = nil
         notify()
     }
 
     func search(_ query: String) -> [VoiceRecord] {
-        let words = query.split(whereSeparator: { $0.isWhitespace })
+        let words = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return records }
         return records.filter { record in
-            words.allSatisfy { record.text.localizedStandardContains(String($0)) ||
-                               record.source.localizedStandardContains(String($0)) }
+            words.allSatisfy { record.text.localizedStandardContains($0) ||
+                               record.source.localizedStandardContains($0) }
         }
     }
 

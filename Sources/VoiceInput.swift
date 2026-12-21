@@ -7,12 +7,20 @@ final class VoiceInput: NSObject {
     let name = "VoiceInput"
     let store = VoiceStore()
     private enum State {
-        case idle, authorizing, recording, editing, finishing
-        var canCancel: Bool { self == .recording || self == .editing }
+        case idle, authorizing, recording, finishing
+        var canCancel: Bool { self == .recording }
     }
+    var isBusy: Bool { state != .idle }
+    var onIdle: (() -> Void)?
     private var state = State.idle {
         didSet {
             if oldValue.canCancel != state.canCancel { updateCancelShortcut() }
+            if state == .idle {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isBusy else { return }
+                    self.onIdle?()
+                }
+            }
         }
     }
     private lazy var hud = VoiceHUD()
@@ -43,7 +51,6 @@ final class VoiceInput: NSObject {
     private var toastID = UUID()
     var onOpenSettings: (() -> Void)?
     private var draft: DictationDraft?
-    private var muteOnResume = false
     private var failedShortcut = false
 
     func start() {
@@ -53,9 +60,13 @@ final class VoiceInput: NSObject {
         hud.onAISelection = { AICorrection.shared.select($0) }
         speaker.onChange = { [weak self] in self?.refreshSpeaker() }
         hud.onSpeaker = { [weak self] enabled in self?.changeSpeaker(enabled: enabled) }
-        hud.onPause = { [weak self] in self?.pauseForEditing() ?? false }
-        hud.onResume = { [weak self] in self?.resumeAtSelection() }
-        hud.onConfirm = { [weak self] in self?.confirmEdits() }
+        hud.onStartEditing = { [weak self] in
+            guard let self, self.state == .recording else { return false }
+            self.target = NSWorkspace.shared.frontmostApplication
+            self.capture?.beginNewPhrase()
+            return true
+        }
+        hud.onManualEdit = { [weak self] in self?.capture?.beginNewPhrase() }
         hud.onMicrophone = { [weak self] uid in self?.changeMicrophone(uid) }
         menuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         NotificationCenter.default.addObserver(self, selector: #selector(connectionsChanged),
@@ -64,6 +75,9 @@ final class VoiceInput: NSObject {
                                                name: AICorrection.selectionChanged, object: nil)
         rebuildStatusMenu()
         installShortcuts()
+        #if KOETANE_HAAS
+        HaasEngine.shared.prepare(for: store.settings.liveModel)
+        #endif
         updateState()
     }
 
@@ -242,9 +256,12 @@ final class VoiceInput: NSObject {
                 new[key] = try register(after, key: key)
             }
             try store.saveSettings(settings)
+            #if KOETANE_HAAS
+            HaasEngine.shared.prepare(for: settings.liveModel)
+            #endif
             if state.canCancel || state == .authorizing {
                 hud.cancelShortcut = settings.cancelShortcut
-                hud.setLayout(mode: settings.previewMode ?? .three, items: settings.barItems)
+                hud.setLayout(mode: settings.transcriptMode, items: settings.barItems)
                 if state == .recording { scheduleMeter(for: settings.barItems) }
             }
         } catch {
@@ -260,7 +277,6 @@ final class VoiceInput: NSObject {
             speaker.setMuted(settings.muteSpeakersDuringRecording == true)
             refreshSpeaker()
         }
-        if muteChanged && state == .editing { muteOnResume = settings.muteSpeakersDuringRecording == true }
         updateState()
     }
 
@@ -274,7 +290,6 @@ final class VoiceInput: NSObject {
             guard !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
             beginRecording()
         case .recording: endRecording()
-        case .editing: resumeAtSelection()
         case .authorizing, .finishing: break
         }
     }
@@ -290,10 +305,10 @@ final class VoiceInput: NSObject {
         recordingModel = recordingSettings.liveModel
         state = .authorizing
         hud.cancelShortcut = recordingSettings.cancelShortcut
-        hud.show(mode: recordingSettings.previewMode ?? .three, items: recordingSettings.barItems)
+        hud.show(mode: recordingSettings.transcriptMode, items: recordingSettings.barItems)
         hud.setStatus(L("マイクの準備中", "Preparing microphone…"))
         updateState()
-        SpeechCapture.authorize { [weak self] error in
+        SpeechCapture.authorize(model: recordingModel) { [weak self] error in
             guard let self, self.state == .authorizing else { return }
             if let error { self.fail(error); return }
             self.startCapture()
@@ -306,25 +321,20 @@ final class VoiceInput: NSObject {
         do {
             try store.reloadDictionary()
         } catch { log(name, "dictionary read failure") }
-        let vocabulary = store.replacements.map(\.replacement).filter { !$0.isEmpty }
         do {
-            let mute = state == .editing ? muteOnResume : store.settings.muteSpeakersDuringRecording == true
+            let mute = store.settings.muteSpeakersDuringRecording == true
             speaker.begin(mute: mute)
             try engine.start(model: recordingModel,
                              microphone: recordingSettings.microphoneUID,
-                             vocabulary: vocabulary, onText: { [weak self] text in
+                             vocabulary: recordingSettings.replacementsEnabled ? store.vocabulary : [], onText: { [weak self] text in
                 guard let self, self.state == .recording else { return }
-                self.showRecognition(text)
+                self.hud.recognize(text)
             }, onProcessing: { [weak self] in
                 self?.beginFinishing()
                 self?.speaker.end()
             }, onFinish: { [weak self] text, note in
                 self?.finishRecording(text: text, note: note)
             })
-            if state == .editing {
-                hud.closeEditor()
-                showRecognition("")
-            }
             startedAt = Date()
             state = .recording
             if !mute { play(recordingSettings.startSound) }
@@ -332,14 +342,7 @@ final class VoiceInput: NSObject {
             refreshRecordingControls()
             scheduleMeter(for: store.settings.barItems)
             updateState()
-        } catch {
-            if state == .editing {
-                engine.cancel()
-                capture = nil
-                speaker.end()
-                hud.showResumeError()
-            } else { fail(error.localizedDescription) }
-        }
+        } catch { fail(error.localizedDescription) }
     }
 
     private func scheduleMeter(for items: Set<RecordingBarItem>) {
@@ -360,45 +363,10 @@ final class VoiceInput: NSObject {
         meter.fire()
     }
 
-    private func showRecognition(_ speech: String) {
-        let text = draft?.inserting(speech) ?? speech
-        let insertion = draft.map { $0.selection.location + speech.utf16.count }
-        hud.update(text: text, insertion: insertion)
-    }
-
     private func endSegment() {
         recordedDuration += Date().timeIntervalSince(startedAt)
         timer?.invalidate()
         timer = nil
-    }
-
-    private func pauseForEditing() -> Bool {
-        guard state == .recording else { return false }
-        if draft == nil { target = NSWorkspace.shared.frontmostApplication }
-        state = .editing
-        endSegment()
-        capture?.cancel()
-        capture = nil
-        muteOnResume = speaker.isAvailable ? speaker.isMuted : store.settings.muteSpeakersDuringRecording == true
-        speaker.end()
-        updateState()
-        return true
-    }
-
-    private func resumeAtSelection() {
-        guard state == .editing else { return }
-        draft = hud.editedDraft()
-        startCapture()
-    }
-
-    private func confirmEdits() {
-        guard state == .editing else { return }
-        let edited = hud.editedDraft()
-        draft = nil
-        pendingAI = hud.selectedAI
-        state = .finishing
-        hud.closeEditor()
-        finishRecording(text: edited.text, note: nil)
     }
 
     private func changeSpeaker(enabled: Bool) {
@@ -481,6 +449,7 @@ final class VoiceInput: NSObject {
 
     private func beginFinishing() {
         guard state == .recording else { return }
+        draft = hud.finishEditing()
         if draft == nil { target = NSWorkspace.shared.frontmostApplication }
         pendingAI = hud.selectedAI
         state = .finishing
@@ -523,7 +492,7 @@ final class VoiceInput: NSObject {
     // 辞書の語句は送信せず、最後にこの Mac で置換する。
     private func deliverTranscript(_ text: String, note: String?) {
         guard state == .finishing else { return }
-        defer { hud.hide() }
+        hud.hide()
         correctionTask = nil
         pendingAI = nil
         let corrected = store.corrected(text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -600,7 +569,6 @@ final class VoiceInput: NSObject {
         switch state {
         case .idle: title = L("録音開始", "Start Recording"); active = true
         case .recording: title = L("録音停止", "Stop Recording"); active = true
-        case .editing: title = L("録音を再開", "Resume recording"); active = true
         case .authorizing: title = L("準備中", "Preparing…"); active = false
         case .finishing:
             title = pendingAI?.correctionTitle ?? L("文字起こし中", "Transcribing…")
@@ -693,6 +661,9 @@ final class VoiceWorkspace: NSView {
     let history: VoiceHistoryView
     let preferences: VoicePreferencesView
     private let dictionary: VoiceDictionaryView
+    #if KOETANE_RELEASE
+    private let updates = NSPopUpButton(frame: .zero, pullsDown: true)
+    #endif
     private let tabs = NSSegmentedControl(labels: [L("履歴", "History"), L("設定", "Settings"), L("辞書", "Dictionary")], trackingMode: .selectOne, target: nil, action: nil)
 
     init(store: VoiceStore) {
@@ -720,6 +691,21 @@ final class VoiceWorkspace: NSView {
         tabs.translatesAutoresizingMaskIntoConstraints = false
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(tabs)
+        #if KOETANE_RELEASE
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let menu = AppUpdates.shared.makeMenu()
+        menu.insertItem(withTitle: "v" + version, action: nil, keyEquivalent: "", at: 0)
+        updates.menu = menu
+        updates.controlSize = .small
+        updates.toolTip = L("アップデート", "Updates")
+        updates.setAccessibilityLabel(updates.toolTip)
+        updates.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(updates)
+        NSLayoutConstraint.activate([
+            updates.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
+            updates.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -30)
+        ])
+        #endif
         addSubview(content)
         NSLayoutConstraint.activate([
             tabs.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -759,7 +745,11 @@ final class VoiceWorkspace: NSView {
         tabs.selectedSegment = index
         history.isHidden = index != 0
         preferences.isHidden = index != 1
+        #if KOETANE_RELEASE
+        updates.isHidden = index != 1
+        #endif
         dictionary.isHidden = index != 2
+        if index == 0 { history.refreshIfNeeded() }
         if index == 1 { preferences.refresh() }
         if index == 2 { dictionary.refresh() }
     }

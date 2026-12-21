@@ -118,6 +118,10 @@ func checkOutput() {
 
 func checkRecognitionModels() {
     var settings = VoiceSettings()
+    precondition(settings.liveModel == VoiceModel.defaultJapanese)
+    precondition(VoiceModel.initialModels.first == settings.liveModel)
+    precondition(Set(VoiceModel.initialModels).count == VoiceModel.initialModels.count)
+    settings.selectLiveModel(.appleJapanese)
     precondition(settings.liveModel == .appleJapanese)
     for model in VoiceModel.allCases {
         settings.model = model.rawValue
@@ -136,8 +140,9 @@ func checkHistoryAndPreferences() {
     precondition(VoiceStore.limitedHistory(records, limit: nil).count == 4)
     precondition(VoiceStore.limitedHistory(records, limit: 0).count == 4)
     precondition(VoiceSettings().historyLimit == nil)
-    precondition(AppTheme.allCases.filter { $0.palette.light }.count == 3)
-    precondition(AppTheme.allCases.filter { !$0.palette.light }.count == 5)
+    precondition(AppTheme.allCases.filter { $0.palette.light }.count == 10)
+    precondition(AppTheme.allCases.filter { !$0.palette.light }.count == 12)
+    precondition(Set(AppTheme.allCases.map { $0.palette.title }).count == 22)
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     for language in ["ja", "en"] {
@@ -211,5 +216,17 @@ words.update("次のマイクです", start: 0, end: 1)
 words.update("次のマイクです。", start: 0, end: 1.1)
 precondition(words.text == "最初の文章です。\n次の文章です。\n最後です。\n次のマイクです。")
 let settings = try JSONDecoder().decode(VoiceSettings.self, from: JSONEncoder().encode(VoiceSettings()))
-precondition(!settings.autoPaste && settings.copyToClipboard != false && settings.model == "apple-ja")
+precondition(settings.transcriptMode == .full && settings.transcriptMode.lineLimit == nil)
+var older = settings
+older.previewMode = nil
+precondition(older.transcriptMode == .full)
+for choice in VoicePreviewMode.allCases {
+    older.previewMode = choice
+    let result = try JSONDecoder().decode(VoiceSettings.self, from: JSONEncoder().encode(older))
+    precondition(result.transcriptMode == choice)
+}
+precondition(!settings.autoPaste && settings.copyToClipboard != false && settings.model == VoiceModel.defaultJapanese.rawValue)
 print("Transcript and settings OK")
+#if KOETANE_STORE_TESTS
+try checkVoiceStore()
+#endif

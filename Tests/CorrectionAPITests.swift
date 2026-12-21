@@ -66,6 +66,11 @@ func checkAISelection() {
 
 @main struct CorrectionAPITests {
     static func main() async throws {
+        let now = Date()
+        let example = CorrectionAccess(provider: .chatGPT, token: "mock", expires: now.addingTimeInterval(120))
+        precondition(example.isValid(for: .chatGPT, now: now))
+        precondition(!example.isValid(for: .openAI, now: now))
+        precondition(!example.isValid(for: .chatGPT, now: now.addingTimeInterval(30)))
         checkAISelection()
         let plan = AIModel(id:"gpt-5-example",name:"Example")
         let token = "fake_test_only"

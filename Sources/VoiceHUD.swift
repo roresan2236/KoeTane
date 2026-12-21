@@ -3,11 +3,16 @@ import AppKit
 final class VoiceHUD: NSObject, ThemeObserver {
     private let panel: DictationPanel
     private let preview = DictationTextView(usingTextLayoutManager: false)
+    private let transcriptBackground = NSView()
     private lazy var scroll = preview.embedInScrollView(frame: NSRect(x: 16, y: 43, width: 528, height: 20))
     private let settings = RecordingButton(symbol: "gearshape", label: L("設定を開く", "Open Settings"))
     private let cancel = RecordingButton(title: RecordingBarItem.cancelTitle)
     private let microphone = RecordingPicker()
     private let aiPicker = RecordingPicker()
+    private var aiChoices: [AIChoice] = []
+    private var hasAIChoices = false
+    private var microphoneNames: [String] = []
+    private var microphoneUIDs: [String] = []
     var onAISelection: ((AIChoice?) -> Void)?
     var selectedAI: AIChoice? {
         guard !aiPicker.isHidden else { return nil }
@@ -20,18 +25,15 @@ final class VoiceHUD: NSObject, ThemeObserver {
     var onSpeaker: ((Bool) -> Void)?
     var onCancel: (() -> Void)?
     var onMicrophone: ((String) -> Void)?
-    var onPause: (() -> Bool)?
-    var onResume: (() -> Void)?
-    var onConfirm: (() -> Void)?
-    private let resume = RecordingButton(title: "")
-    private let confirm = RecordingButton(title: "", toggle: true)
+    var onStartEditing: (() -> Bool)?
+    var onManualEdit: (() -> Void)?
     private var insertionIndex: Int?
     private var previewOffset: Int?
     private var lastSecond = 0
     private var isEditing: Bool { panel.editing }
     private var maxHeight: CGFloat = 500
     private var currentText = ""
-    private var mode = VoicePreviewMode.three
+    private var mode = VoicePreviewMode.full
     private var barItems = Set(RecordingBarItem.allCases)
     private var visibleFrame = NSRect(x: 0, y: 0, width: 960, height: 680)
     private var showingControls = false
@@ -70,8 +72,10 @@ final class VoiceHUD: NSObject, ThemeObserver {
         preview.isEditable = false
         preview.isSelectable = false
         preview.textContainer?.lineFragmentPadding = 0
-        preview.font = .systemFont(ofSize: 15)
-        preview.textColor = .labelColor
+        preview.configureTranscript()
+        transcriptBackground.wantsLayer = true
+        transcriptBackground.layer?.cornerRadius = 9
+        root.addSubview(transcriptBackground)
         settings.target = self
         settings.action = #selector(openSettings)
         status.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -103,19 +107,11 @@ final class VoiceHUD: NSObject, ThemeObserver {
         microphone.setAccessibilityLabel(L("入力マイク", "Microphone"))
         microphone.cell?.lineBreakMode = .byTruncatingTail
         speaker.action = #selector(changeSpeaker)
-        resume.target = self
-        resume.action = #selector(resumeRecording)
-        confirm.target = self
-        confirm.action = #selector(confirmEditing)
-        for button in [resume, confirm] {
-            button.isHidden = true
-            root.addSubview(button)
-        }
         preview.startEditing = { [weak self] in self?.beginEditing() ?? false }
         preview.selectionReady = { [weak self] in self?.expandEditor() }
-        preview.confirm = { [weak self] in self?.onConfirm?() }
-        NotificationCenter.default.addObserver(self, selector: #selector(updateEditorLabels),
-            name: NSTextView.didChangeSelectionNotification, object: preview)
+        preview.onManualEdit = { [weak self] in self?.onManualEdit?() }
+        preview.onLayoutChange = { [weak self] in self?.resizeEditor() }
+        preview.confirm = { [weak self] in self?.onStop?() }
         refreshEditorHint()
         for view in [micIcon, wave, status, elapsed, scroll, settings, cancel, microphone, speaker, aiPicker] {
             root.addSubview(view)
@@ -129,6 +125,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
         processing.refresh()
         panel.contentView?.layer?.backgroundColor = Style.surface.withAlphaComponent(0.98).cgColor
         panel.contentView?.layer?.borderColor = Style.border.cgColor
+        transcriptBackground.layer?.backgroundColor = Style.accent.blended(withFraction: 0.68, of: .black)?.cgColor
+        transcriptBackground.isHidden = !Style.theme.palette.light || scroll.isHidden
         for view in [wave, cancel, speaker, microphone, aiPicker, settings] {
             view.needsDisplay = true
         }
@@ -148,7 +146,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
         insertionIndex = nil
         showingControls = false
         currentText = ""
-        setAIChoices([])
+        hasAIChoices = false
+        aiPicker.selectItem(at: 0)
         status.stringValue = L("準備中", "Preparing…")
         lastSecond = 0
         elapsed.stringValue = "0:00"
@@ -164,7 +163,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
 
     private func layoutRecordingControls() {
         let layout = RecordingBarLayout(items: barItems, mode: mode, availableWidth: visibleFrame.width - 32,
-                                        hasAI: aiPicker.numberOfItems > 1)
+                                        hasAI: hasAIChoices)
         aiPicker.isHidden = !showingControls || layout.aiFrame == nil
         if let frame = layout.aiFrame { aiPicker.frame = frame }
         inlineText = layout.inlineText
@@ -182,22 +181,31 @@ final class VoiceHUD: NSObject, ThemeObserver {
         status.frame = NSRect(x: micIcon.frame.maxX + 10, y: 13, width: max(0, width - micIcon.frame.maxX - 22), height: 18)
         panel.setFrame(NSRect(x: floor(visibleFrame.midX - width / 2), y: visibleFrame.minY + 24,
                               width: width, height: panel.frame.height), display: false)
-        update(text: currentText, insertion: insertionIndex, forceLayout: true)
+        if isEditing {
+            resizeEditor()
+        } else {
+            update(text: currentText, insertion: insertionIndex, forceLayout: true)
+        }
     }
 
     func setAIChoices(_ choices: [AIChoice], selected: AIChoice? = nil) {
-        aiPicker.removeAllItems()
-        aiPicker.addItem(withTitle: L("AI補正 オフ", "AI correction off"))
-        for (choice, title) in zip(choices, AIChoice.menuTitles(for: choices)) {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            item.representedObject = choice
-            aiPicker.menu?.addItem(item)
+        let layoutChanged = hasAIChoices != !choices.isEmpty
+        hasAIChoices = !choices.isEmpty
+        if choices != aiChoices || aiPicker.numberOfItems == 0 {
+            aiChoices = choices
+            aiPicker.removeAllItems()
+            aiPicker.addItem(withTitle: L("AI補正 オフ", "AI correction off"))
+            for (choice, title) in zip(choices, AIChoice.menuTitles(for: choices)) {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.representedObject = choice
+                aiPicker.menu?.addItem(item)
+            }
         }
         let index = selected.flatMap { choices.firstIndex(of: $0) }
         aiPicker.selectItem(at: index.map { $0 + 1 } ?? 0)
         updateAIHint()
-        if isEditing { layoutEditor() }
-        else if showingControls { layoutRecordingControls() }
+        guard layoutChanged else { return }
+        if showingControls { layoutRecordingControls() }
     }
 
     @objc private func changeAI() {
@@ -217,7 +225,6 @@ final class VoiceHUD: NSObject, ThemeObserver {
     func refreshLanguage() {
         processing.refresh()
         refreshEditorHint()
-        updateEditorLabels()
         cancel.title = RecordingBarItem.cancelTitle
         updateCancelLabel()
         micIcon.toolTip = L("録音を停止", "Stop recording")
@@ -234,13 +241,22 @@ final class VoiceHUD: NSObject, ThemeObserver {
         showingControls = true
         micIcon.isEnabled = true
         layoutRecordingControls()
-        microphone.removeAllItems()
-        for (uid, name) in [("", L("標準マイク", "Default mic"))] + AudioDevices.inputs().map({ ($0.uid, $0.name) }) {
-            let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
-            item.representedObject = uid
-            microphone.menu?.addItem(item)
-            if uid == microphoneUID { microphone.select(item) }
+        let devices = AudioDevices.inputs()
+        let names = [L("標準マイク", "Default mic")] + devices.map(\.name)
+        let uids = [""] + devices.map(\.uid)
+        if names != microphoneNames || uids != microphoneUIDs {
+            microphoneNames = names
+            microphoneUIDs = uids
+            microphone.removeAllItems()
+            for (uid, name) in zip(uids, names) {
+                let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+                item.representedObject = uid
+                microphone.menu?.addItem(item)
+            }
         }
+        let selected = uids.firstIndex(of: microphoneUID) ?? 0
+        microphone.selectItem(at: selected)
+        microphone.selectedItem?.title = names[selected]
         microphone.toolTip = microphone.titleOfSelectedItem
         microphone.needsDisplay = true
     }
@@ -283,14 +299,15 @@ final class VoiceHUD: NSObject, ThemeObserver {
     }
 
     private func refreshEditorHint() {
-        preview.toolTip = L("クリックして一時停止し、文章を編集します。", "Click to pause recording and edit the transcript.")
+        preview.toolTip = L("録音したまま編集できます。範囲を選んで話すと、その部分を置き換えます。",
+                            "Edit while recording. Select text and speak to replace it.")
         preview.setAccessibilityLabel(L("文字起こし", "Transcript"))
     }
 
     private func beginEditing() -> Bool {
-        guard showingControls, !currentText.isEmpty, onPause?() == true else { return false }
-        showingControls = false
+        guard showingControls, !scroll.isHidden, onStartEditing?() == true else { return false }
         panel.editing = true
+        if currentText.isEmpty { preview.string = "" }
         preview.isEditable = true
         preview.isSelectable = true
         panel.makeKey()
@@ -300,85 +317,41 @@ final class VoiceHUD: NSObject, ThemeObserver {
 
     private func expandEditor() {
         guard isEditing else { return }
-        let draft = DictationDraft.fromPreview(preview.string, selection: preview.selectedRange(), fullText: currentText, start: previewOffset)
-        preview.resetCursors()
-        preview.string = draft.text
-        preview.undoManager?.removeAllActions()
-        preview.insertionPointColor = Style.accent
-        preview.toolTip = L("範囲を選ぶと、その部分だけ録り直せます。", "Select text to replace just that part by voice.")
-        layoutEditor()
+        let draft = DictationDraft.fromPreview(preview.string, selection: preview.selectedRange(),
+                                               fullText: currentText, start: previewOffset)
+        preview.resetSpeech()
+        if preview.string != draft.text { preview.string = draft.text }
         preview.setSelectedRange(draft.selection)
-        preview.scrollRangeToVisible(draft.selection)
-        updateEditorLabels()
+        resizeEditor()
     }
 
-    private func layoutEditor() {
-        let width = min(visibleFrame.width - 32, max(620, panel.frame.width))
-        let height = min(maxHeight, max(150, min(270, panel.frame.height)))
-        panel.setFrame(NSRect(x: floor(visibleFrame.midX - width / 2), y: visibleFrame.minY + 24,
-                              width: width, height: height), display: false)
-        for control in [wave, elapsed, micIcon, settings, speaker, microphone] { control.isHidden = true }
-        for control in [status, cancel, resume, confirm, scroll] { control.isHidden = false }
-        aiPicker.isHidden = barItems.isEmpty || aiPicker.numberOfItems < 2
-        cancel.frame = NSRect(x: 10, y: 8, width: RecordingBarItem.cancel.width, height: 28)
-        confirm.frame = NSRect(x: width - 82, y: 8, width: 72, height: 28)
-        resume.frame = NSRect(x: confirm.frame.minX - 138, y: 8, width: 132, height: 28)
-        aiPicker.frame = NSRect(x: resume.frame.minX - 146, y: 8, width: 140, height: 28)
-        let right = aiPicker.isHidden ? resume.frame.minX : aiPicker.frame.minX
-        status.frame = NSRect(x: cancel.frame.maxX + 12, y: 13, width: max(0, right - cancel.frame.maxX - 20), height: 18)
-        scroll.hasVerticalScroller = true
-        scroll.frame = NSRect(x: 16, y: 47, width: width - 32, height: height - 61)
-        preview.minSize = NSSize(width: 0, height: scroll.contentSize.height)
-        preview.setFrameSize(scroll.contentSize)
-        preview.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
-        preview.sizeToFit()
-        updateEditorLabels()
+    func recognize(_ text: String) {
+        if isEditing { preview.applySpeech(text) }
+        else { update(text: text) }
     }
 
-    @objc private func updateEditorLabels() {
-        guard isEditing else { return }
-        status.stringValue = L("編集中・マイク停止", "Editing · Mic paused")
-        resume.title = preview.selectedRange().length > 0
-            ? L("選択部分を録り直す", "Replace selection") : L("ここから録音", "Record here")
-        confirm.title = L("確定", "Finish")
-        confirm.toolTip = L("編集を確定して入力（⌘Return）", "Finish dictation (⌘Return)")
-        confirm.state = .on
+    func finishEditing() -> DictationDraft? {
+        guard isEditing else { return nil }
+        let draft = preview.finalDraft()
+        closeEditor()
+        return draft
     }
 
-    @objc private func resumeRecording() { onResume?() }
-    @objc private func confirmEditing() { onConfirm?() }
-
-    func editedDraft() -> DictationDraft {
-        preview.unmarkText()
-        preview.collapseToPrimaryCursor()
-        return DictationDraft(text: preview.string, selection: preview.selectedRange())
-    }
-
-    func showResumeError() {
-        status.stringValue = L("マイクを再開できません", "Couldn’t resume mic")
-    }
-
-    func closeEditor() {
-        guard isEditing else { return }
+    private func closeEditor() {
+        preview.resetSpeech()
         panel.makeFirstResponder(nil)
-        panel.resignKey()
+        if panel.isKeyWindow { panel.resignKey() }
         panel.editing = false
-        preview.resetCursors()
-        preview.undoManager?.removeAllActions()
         preview.isEditable = false
         preview.isSelectable = false
         currentText = preview.string
-        refreshEditorHint()
-        resume.isHidden = true
-        confirm.isHidden = true
-        layoutRecordingControls()
     }
 
     func setLayout(mode: VoicePreviewMode, items: Set<RecordingBarItem>) {
         guard self.mode != mode || barItems != items else { return }
         self.mode = mode
         barItems = items
-        if panel.isVisible && !isEditing { layoutRecordingControls() }
+        if panel.isVisible { layoutRecordingControls() }
     }
 
     func showProcessing(_ choice: AIChoice, transcript: String? = nil) {
@@ -399,15 +372,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
         guard !isEditing, forceLayout || insertion != insertionIndex || text != currentText else { return }
         insertionIndex = insertion
         currentText = text
-        scroll.hasVerticalScroller = mode == .full
-        scroll.isHidden = mode == .hidden
-        if scroll.isHidden {
-            setHeight(44)
-            return
-        }
-        guard let layout = preview.layoutManager, let container = preview.textContainer else { return }
-        let left: CGFloat = inlineText ? 46 : 16
-        let width = panel.frame.width - left - 16
+        guard showTranscript() else { return }
         let placeholder = showingControls ? L("話してください…", "Start speaking…") : L("マイクの準備中…", "Preparing microphone…")
         let value = text.isEmpty ? placeholder : text
         let follow = scroll.documentVisibleRect.maxY >= preview.bounds.height - 3 || mode != .full
@@ -420,25 +385,9 @@ final class VoiceHUD: NSObject, ThemeObserver {
             previewOffset = fragment.offset
             preview.string = fragment.text
         }
-        preview.setFrameSize(NSSize(width: width, height: 1))
-        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-        layout.ensureLayout(for: container)
-        let bounds = layout.usedRect(for: container)
-        var height = min(maxHeight, ceil(bounds.height))
-        if mode != .full {
-            var lines: [CGFloat] = []
-            layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { rect, _, _, _, _ in
-                lines.append(rect.minY)
-            }
-            let count = mode == .single ? 1 : 3
-            height = ceil(bounds.maxY - (lines.suffix(count).first ?? 0))
-        }
-        if keepingHeight { height = scroll.frame.height }
-        else { setHeight(inlineText ? max(44, height + 12) : height + 55) }
-        let y = inlineText ? floor((panel.frame.height - height) / 2) : 43
-        scroll.frame = NSRect(x: left, y: y, width: width, height: height)
-        preview.minSize = NSSize(width: 0, height: height)
-        preview.setFrameSize(NSSize(width: width, height: max(height, ceil(bounds.height))))
+        fitTranscript(keepingHeight: keepingHeight)
+        guard let layout = preview.layoutManager else { return }
+        let height = scroll.contentSize.height
         let bottom = max(0, preview.bounds.height - height)
         var yOffset = follow ? bottom : min(oldOrigin.y, bottom)
         if let insertion, insertion > 0, insertion < value.utf16.count {
@@ -450,6 +399,42 @@ final class VoiceHUD: NSObject, ThemeObserver {
         }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: yOffset))
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    private func showTranscript() -> Bool {
+        scroll.isHidden = mode == .hidden
+        transcriptBackground.isHidden = !Style.theme.palette.light || scroll.isHidden
+        if scroll.isHidden {
+            if panel.firstResponder === preview { panel.makeFirstResponder(nil) }
+            setHeight(44)
+            return false
+        }
+        scroll.hasVerticalScroller = mode == .full
+        return true
+    }
+
+    private func resizeEditor() {
+        guard isEditing, showTranscript() else { return }
+        fitTranscript(keepingHeight: false)
+        preview.scrollRangeToVisible(preview.selectedRange())
+    }
+
+    // 編集中は文字列や選択範囲を入れ直さず、表示領域だけを伸縮する。
+    private func fitTranscript(keepingHeight: Bool) {
+        let left: CGFloat = inlineText ? 46 : 16
+        let width = panel.frame.width - left - 16
+        if scroll.frame.width != width { scroll.frame.size.width = width }
+        let textWidth = scroll.contentSize.width
+        if preview.frame.width != textWidth { preview.setFrameSize(NSSize(width: textWidth, height: preview.frame.height)) }
+        let size = preview.transcriptHeights(lineLimit: mode.lineLimit, maxHeight: maxHeight)
+        let height = keepingHeight ? scroll.frame.height : size.visible
+        let bottom: CGFloat = Style.theme.palette.light ? 47 : 43
+        if !keepingHeight { setHeight(inlineText ? max(44, height + 12) : height + bottom + 12) }
+        let y = inlineText ? floor((panel.frame.height - height) / 2) : bottom
+        scroll.frame = NSRect(x: left, y: y, width: width, height: height)
+        transcriptBackground.frame = scroll.frame.insetBy(dx: -7, dy: -5)
+        preview.minSize = NSSize(width: 0, height: height)
+        preview.setFrameSize(NSSize(width: textWidth, height: max(height, size.document)))
     }
 
     private func setHeight(_ height: CGFloat) {

@@ -100,12 +100,13 @@ final class VoicePreferencesView: NSView, ThemeObserver {
     private let history = ShortcutCaptureButton()
     private let microphone = NSPopUpButton()
     private let model = NSPopUpButton()
+    #if KOETANE_HAAS
+    private let modelStatus = Style.label("", size: 12, color: .secondaryLabelColor)
+    #endif
     private let aiModel = NSPopUpButton()
     private let aiHint = Style.label("", size: 12, color: .secondaryLabelColor)
     private var pairedSections: [PreferencesPair] = []
     private var permissionGuide: InputPermissionGuide?
-    private let previewMode = NSPopUpButton()
-    private let barPopover = NSPopover()
     private let startSound = NSPopUpButton()
     private let stopSound = NSPopUpButton()
     private let muteSpeakers = NSSwitch()
@@ -154,8 +155,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             }
             button.onCapture = { [weak self] value in self?.onCapture?(value) }
         }
-        previewMode.addItems(withTitles: VoicePreviewMode.allCases.map(\.title))
-        for item in [microphone, model, previewMode, startSound, stopSound, muteSpeakers, autoPaste, clipboard, saveHistory, replacements] {
+        for item in [microphone, model, startSound, stopSound, muteSpeakers, autoPaste, clipboard, saveHistory, replacements] {
             item.target = self
             item.action = #selector(changed)
         }
@@ -163,7 +163,6 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         permissions.action = #selector(openPermissions)
         permissions.bezelStyle = .rounded
         permissions.title = L("許可の設定方法…", "Permissions…")
-        previewMode.setAccessibilityLabel(L("録音中の文字表示", "Live transcript"))
         aiModel.target = self
         aiModel.action = #selector(selectAIModel)
         aiModel.setAccessibilityLabel(L("AI補正モデル", "AI correction model"))
@@ -179,13 +178,40 @@ final class VoicePreferencesView: NSView, ThemeObserver {
                                                name: AICorrection.selectionChanged, object: nil)
     }
 
+    private func recognitionRow() -> NSView {
+        let title = L("リアルタイム認識", "Live recognition")
+        #if KOETANE_HAAS
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshModelStatus),
+                                               name: HaasEngine.statusChanged, object: nil)
+        refreshModelStatus()
+        return PreferencesLayout.row(title, model, hint: modelStatus)
+        #else
+        return PreferencesLayout.row(title, model)
+        #endif
+    }
+
+    #if KOETANE_HAAS
+    @objc private func refreshModelStatus() {
+        let state = HaasEngine.shared.status
+        modelStatus.isHidden = state == .idle
+        modelStatus.textColor = state == .unavailable ? .systemOrange : .secondaryLabelColor
+        switch state {
+        case .idle: modelStatus.stringValue = ""
+        case .loading: modelStatus.stringValue = L("モデルを読み込み中…", "Loading model…")
+        case .ready: modelStatus.stringValue = L("準備完了・このMacで認識", "Ready · On this Mac")
+        case .unavailable: modelStatus.stringValue = L("認識できません。再選択してください", "Unavailable. Select again.")
+        }
+    }
+    #endif
+
     private func recordingSection() -> NSView {
         let refreshMic = NSButton(title: L("再検出", "Refresh"), target: self, action: #selector(refresh))
-        let customize = NSButton(title: L("表示項目…", "Customize…"), target: self, action: #selector(customizeBar(_:)))
+        let customize = NSButton(title: L("録音バーのカスタマイズ…", "Customize Recording Bar…"),
+                                 target: self, action: #selector(customizeBar))
         return PreferencesLayout.section(L("録音中", "Recording"), symbol: "waveform", rows: [
             PreferencesLayout.row(L("マイク", "Microphone"), microphone, refreshMic),
-            PreferencesLayout.row(L("リアルタイム認識", "Live recognition"), model),
-            PreferencesLayout.row(L("録音バー", "Recording bar"), previewMode, customize)
+            recognitionRow(),
+            PreferencesLayout.row(L("文字とボタン", "Text and controls"), customize)
         ])
     }
 
@@ -242,6 +268,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         palette.addSubview(themes)
         NSLayoutConstraint.activate([
             themes.leadingAnchor.constraint(equalTo: palette.leadingAnchor),
+            themes.trailingAnchor.constraint(equalTo: palette.trailingAnchor),
             themes.topAnchor.constraint(equalTo: palette.topAnchor),
             themes.bottomAnchor.constraint(equalTo: palette.bottomAnchor, constant: -8)
         ])
@@ -343,16 +370,16 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         }
     }
 
-    @objc private func customizeBar(_ sender: NSButton) {
-        if barPopover.isShown { barPopover.close(); return }
-        let editor = BarPreferences(store: store)
-        editor.save = { [weak self] settings in
-            guard let self, self.apply(settings) else { return }
-            self.previewMode.selectItem(withTitle: (settings.previewMode ?? .three).title)
+    @objc private func customizeBar() {
+        guard let window, window.attachedSheet == nil else { return }
+        let editor = BarPreferences(settings: store.settings)
+        window.beginSheet(editor) { [weak self] response in
+            guard let self, response == .OK else { return }
+            var settings = self.store.settings
+            settings.previewMode = editor.selectedMode
+            settings.barItems = editor.selectedItems
+            _ = self.apply(settings)
         }
-        barPopover.contentViewController = editor
-        barPopover.behavior = .transient
-        barPopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
     }
 
     private func refreshPermission() {
@@ -406,7 +433,6 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             microphone.addItem(withTitle: L("未接続のマイク", "Disconnected microphone"))
             microphone.selectItem(at: microphone.numberOfItems - 1)
         } else { microphone.selectItem(at: 0) }
-        previewMode.selectItem(withTitle: (settings.previewMode ?? .three).title)
         models = VoiceModel.availableLiveModels
         model.removeAllItems()
         model.addItems(withTitles: models.map(\.title))
@@ -426,7 +452,6 @@ final class VoicePreferencesView: NSView, ThemeObserver {
     @objc private func changed() {
         let enablingPaste = autoPaste.state == .on && !store.settings.autoPaste
         var settings = store.settings
-        settings.previewMode = VoicePreviewMode.allCases[previewMode.indexOfSelectedItem]
         let micIndex = microphone.indexOfSelectedItem
         if micIndex == 0 { settings.microphoneUID = "" }
         else if microphones.indices.contains(micIndex - 1) { settings.microphoneUID = microphones[micIndex - 1].uid }
@@ -667,71 +692,106 @@ final class VoiceDictionaryView: NSView, NSTableViewDataSource, NSTableViewDeleg
     @objc private func revealFile() { NSWorkspace.shared.activateFileViewerSelecting([VoiceFiles.dictionary]) }
 }
 
-final class BarPreferences: NSViewController {
-    private let store: VoiceStore
-    private let mode = NSPopUpButton()
+final class BarPreferences: NSPanel {
+    private static let modes: [VoicePreviewMode] = [.full, .three, .single, .hidden]
+    private let mode = NSSegmentedControl(labels: BarPreferences.modes.map(\.title), trackingMode: .selectOne,
+                                          target: nil, action: nil)
+    private let hint = NSTextField(wrappingLabelWithString: "")
     private var toggles = [RecordingBarItem: NSSwitch]()
-    var save: ((VoiceSettings) -> Void)?
 
-    init(store: VoiceStore) {
-        self.store = store
-        super.init(nibName: nil, bundle: nil)
+    var selectedMode: VoicePreviewMode { Self.modes[mode.selectedSegment] }
+    var selectedItems: Set<RecordingBarItem> {
+        Set(RecordingBarItem.allCases.filter { toggles[$0]?.state == .on })
     }
-    required init?(coder: NSCoder) { fatalError() }
 
-    override func loadView() {
+    init(settings: VoiceSettings) {
+        super.init(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: false)
+        title = L("録音バーのカスタマイズ", "Customize Recording Bar")
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        backgroundColor = Style.canvas
+        let heading = Style.label(title, size: 20, weight: .bold)
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
-        stack.spacing = 6
-        func add(_ row: NSView) {
+        stack.edgeInsets = NSEdgeInsets(top: 22, left: 24, bottom: 18, right: 24)
+        stack.spacing = 16
+        for row in [heading, transcriptSection(), controlsSection(), footer()] {
             stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalToConstant: 268).isActive = true
+            row.widthAnchor.constraint(equalToConstant: 480).isActive = true
         }
-        add(Style.label(L("録音バーの表示項目", "Recording bar controls"), size: 15, color: Style.accent, weight: .semibold))
-        mode.addItems(withTitles: VoicePreviewMode.allCases.map(\.title))
+        select(mode: settings.transcriptMode, items: settings.barItems)
+        setContentSize(stack.fittingSize)
+        contentView = stack
+    }
+
+    private func transcriptSection() -> NSView {
+        let title = L("文字起こしの表示行数", "Visible transcript lines")
+        mode.segmentDistribution = .fillEqually
+        mode.controlSize = .large
+        mode.setAccessibilityLabel(title)
         mode.target = self
-        mode.action = #selector(changed)
-        mode.setAccessibilityLabel(L("文字表示", "Transcript"))
-        add(Style.row(L("文字表示", "Transcript"), mode))
-        for item in RecordingBarItem.allCases {
+        mode.action = #selector(updateHint)
+        hint.font = .systemFont(ofSize: 12)
+        hint.textColor = .secondaryLabelColor
+        hint.preferredMaxLayoutWidth = 444
+        hint.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+        return Style.card(title, symbol: "text.alignleft", rows: [mode, hint])
+    }
+
+    private func controlsSection() -> NSView {
+        let fields = RecordingBarItem.allCases.map { item in
             let control = NSSwitch()
-            control.controlSize = .small
-            control.target = self
-            control.action = #selector(changed)
             control.setAccessibilityLabel(item.title)
+            control.target = self
+            control.action = #selector(updateHint)
             toggles[item] = control
-            add(Style.row(item.title, control))
+            return Style.row(item.title, control)
         }
-        let icon = NSButton(title: L("マイクのみ", "Mic only"), target: self, action: #selector(iconOnly))
+        let rows = stride(from: 0, to: fields.count, by: 2).map { index in
+            let row = NSStackView(views: Array(fields[index...].prefix(2)))
+            row.distribution = .fillEqually
+            row.spacing = 28
+            return row
+        }
+        return Style.card(L("表示する項目", "Visible controls"), symbol: "slider.horizontal.3", rows: rows)
+    }
+
+    private func footer() -> NSView {
+        let mic = NSButton(title: L("マイクのみ", "Mic only"), target: self, action: #selector(iconOnly))
         let reset = NSButton(title: L("標準に戻す", "Restore defaults"), target: self, action: #selector(restore))
-        add(NSStackView(views: [icon, NSView(), reset]))
-        add(Style.label(L("マイクをクリックすると録音を停止できます。", "Click the mic to stop recording."), size: 11, color: .secondaryLabelColor))
-        sync()
-        view = stack
-        preferredContentSize = stack.fittingSize
+        let cancel = NSButton(title: L("キャンセル", "Cancel"), target: self, action: #selector(cancelChanges))
+        let save = NSButton(title: L("保存", "Save"), target: self, action: #selector(saveChanges))
+        cancel.keyEquivalent = "\u{1b}"
+        save.keyEquivalent = "\r"
+        return NSStackView(views: [mic, reset, NSView(), cancel, save])
     }
 
-    private func sync() {
-        mode.selectItem(withTitle: (store.settings.previewMode ?? .three).title)
-        let items = store.settings.barItems
+    private func select(mode value: VoicePreviewMode, items: Set<RecordingBarItem>) {
+        mode.selectedSegment = Self.modes.firstIndex(of: value) ?? 0
         for (item, control) in toggles { control.state = items.contains(item) ? .on : .off }
+        updateHint()
     }
 
-    private func update(_ items: Set<RecordingBarItem>, mode: VoicePreviewMode) {
-        var settings = store.settings
-        settings.barItems = items
-        settings.previewMode = mode
-        save?(settings)
-        sync()
+    @objc private func updateHint() {
+        switch selectedMode {
+        case .full:
+            hint.stringValue = L("改行や入力に合わせてバーが広がります。画面に収まらない部分はスクロールできます。",
+                                 "The bar grows as you type or speak. Scroll to read text that no longer fits on screen.")
+        case .three, .single:
+            hint.stringValue = L("表示する行数だけを制限します。画面に収まらない文章もすべて入力されます。",
+                                 "This only limits how many lines you see. The entire transcript is still entered.")
+        case .hidden where selectedItems.isEmpty:
+            hint.stringValue = L("マイクだけを表示します。マイクをクリックすると録音を停止できます。",
+                                 "Only the microphone is visible. Click it to stop recording.")
+        case .hidden:
+            hint.stringValue = L("録音中の文章を非表示にします。バーで文章を編集するには、表示行数を選んでください。",
+                                 "The transcript is hidden. Select a line count or Full text to edit while recording.")
+        }
     }
 
-    @objc private func changed() {
-        let items = RecordingBarItem.allCases.filter { toggles[$0]?.state == .on }
-        update(Set(items), mode: VoicePreviewMode.allCases[mode.indexOfSelectedItem])
-    }
-
-    @objc private func iconOnly() { update([], mode: .hidden) }
-    @objc private func restore() { update(Set(RecordingBarItem.allCases), mode: .three) }
+    @objc private func iconOnly() { select(mode: .hidden, items: []) }
+    @objc private func restore() { select(mode: .full, items: Set(RecordingBarItem.allCases)) }
+    @objc private func cancelChanges() { sheetParent?.endSheet(self, returnCode: .cancel) }
+    @objc private func saveChanges() { sheetParent?.endSheet(self, returnCode: .OK) }
 }

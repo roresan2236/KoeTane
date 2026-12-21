@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 enum MainMenu {
     static func build() -> NSMenu {
         let mainMenu = NSMenu()
@@ -30,6 +31,10 @@ enum MainMenu {
         let menu = NSMenu(title: "KoeTane")
         menu.addItem(withTitle: L("KoeTane について", "About KoeTane"),
                      action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        #if KOETANE_RELEASE
+        let updates = AppUpdates.shared.makeMenu()
+        menu.addItem(submenuItem(updates, title: updates.title))
+        #endif
         menu.addItem(.separator())
         if UserDefaults.standard.bool(forKey: "configured") {
             menu.addItem(withTitle: L("設定…", "Settings…"), action: #selector(AppDelegate.openPreferences), keyEquivalent: ",")

@@ -83,6 +83,7 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let clear = NSButton()
     private var rows: [VoiceRecord] = []
     private var reloading = false
+    private var needsRefresh = false
     private var observer: NSObjectProtocol?
     var onRecord: (() -> Void)?
     var onPaste: ((String) -> Void)?
@@ -119,7 +120,13 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
             list.widthAnchor.constraint(greaterThanOrEqualToConstant: 190),
             reader.widthAnchor.constraint(greaterThanOrEqualToConstant: 345)
         ])
-        observer = NotificationCenter.default.addObserver(forName: VoiceStore.changed, object: store, queue: .main) { [weak self] _ in self?.reload() }
+        observer = NotificationCenter.default.addObserver(forName: VoiceStore.changed, object: store, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.needsRefresh = true
+            if self.store.records.isEmpty || (!self.isHidden && (!self.compact || self.window?.isVisible == true)) {
+                self.refreshIfNeeded()
+            }
+        }
         Style.observe(self)
         reload()
     }
@@ -268,7 +275,12 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
         return container([metadata, separator(), scroll, separator(), footer], inset: 20, spacing: 14)
     }
 
+    func refreshIfNeeded() {
+        if needsRefresh { reload() }
+    }
+
     func focusSearch() {
+        refreshIfNeeded()
         window?.makeFirstResponder(search)
         search.setSelectedRange(NSRange(location: 0, length: (search.string as NSString).length))
     }
@@ -279,6 +291,7 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func reload() {
+        needsRefresh = false
         let selected = Set(selection.map(\.id))
         reloading = true
         rows = store.search(search.string)

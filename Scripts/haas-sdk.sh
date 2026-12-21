@@ -1,0 +1,61 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h}/.."
+mkdir -p build/haas-sdk14
+cd build/haas-sdk14
+
+# third-intelligence/Haas-ASR (Apache-2.0) の Swift ライブラリのみを静的リンクする。
+# KoeTane は macOS 14 から起動できる。Haas の認識処理は macOS 15 以降のみ。
+revision=e8764a8b01a3db66b1260eb43b424c3a3536828a
+checksum=4a19b324c49e8eff792527393f080bd55a2b5cfa171e88b0ea602a178c8f0dc4
+archive="Haas-ASR-$revision.tar.gz"
+if [[ ! -f $archive ]]; then
+  download=$(mktemp download.XXXXXX)
+  curl --fail --show-error --location --proto '=https' --max-time 180 \
+    "https://codeload.github.com/third-intelligence/Haas-ASR/tar.gz/$revision" \
+    -o "$download"
+  echo "$checksum  $download" | shasum -a 256 -c -
+  mv "$download" "$archive"
+fi
+echo "$checksum  $archive" | shasum -a 256 -c -
+
+# Swift のバイナリモジュールはコンパイラや SDK を更新したら作り直す。
+key="$(shasum -a 256 ../../Scripts/haas-sdk.sh) $(swiftc --version 2>&1) $(xcrun --sdk macosx --show-sdk-version)"
+if [[ -f build-key && $(<build-key) == "$key" && -s libHaasCoreML.a && \
+      -s HaasCoreML.swiftmodule && -s LICENSE && -s PrivacyInfo.xcprivacy ]]; then
+  exit 0
+fi
+
+stage=$(mktemp -d stage.XXXXXX)
+sources=ondevice/coreml/swift/Sources/HaasCoreML
+tar -xzf "$archive" -C "$stage" --strip-components=1 \
+  "Haas-ASR-$revision/LICENSE" "Haas-ASR-$revision/$sources"
+# 展開したコピーだけで、macOS 15 から提供される Core ML と Swift の API を保護する。
+sed -i '' '/^        configuration.functionName = function$/i\
+        // Modified by KoeTane to guard macOS 15 APIs.\
+        guard #available(macOS 15, *) else { throw HaasError.unsupported("Haas requires macOS 15") }
+' "$stage/$sources/ModelStore.swift"
+sed -i '' '/^    case \.float16:$/a\
+        // Modified by KoeTane to guard macOS 15 APIs.\
+        guard #available(macOS 15, *) else { return }
+' "$stage/$sources/Encoder.swift"
+sed -i '' '/^func decodeUTF8(.*{$/a\
+    // Modified by KoeTane to guard macOS 15 APIs.\
+    guard #available(macOS 15, *) else { return Array(String(decoding: data, as: UTF8.self).unicodeScalars) }
+' "$stage/$sources/Tokenizer.swift"
+for file in ModelStore Encoder Tokenizer; do
+  grep -Fq 'Modified by KoeTane' "$stage/$sources/$file.swift"
+done
+cat >> "$stage/LICENSE" <<EOF
+
+HaasCoreML
+https://github.com/third-intelligence/Haas-ASR/tree/$revision/ondevice/coreml
+KoeTane adds macOS 15 availability checks in ModelStore.swift, Encoder.swift and Tokenizer.swift.
+EOF
+swiftc -target arm64-apple-macos14.0 -swift-version 5 -O -whole-module-optimization \
+  -Xcc -DACCELERATE_NEW_LAPACK -parse-as-library -module-name HaasCoreML \
+  -emit-module -emit-module-path "$stage/HaasCoreML.swiftmodule" \
+  -emit-library -static "$stage/$sources"/*.swift -o "$stage/libHaasCoreML.a"
+mv "$stage/HaasCoreML.swiftmodule" "$stage/libHaasCoreML.a" \
+   "$stage/LICENSE" "$stage/$sources/PrivacyInfo.xcprivacy" .
+print -r -- "$key" > build-key

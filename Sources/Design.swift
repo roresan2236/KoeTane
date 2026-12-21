@@ -8,7 +8,8 @@ private extension NSColor {
 }
 
 enum AppTheme: String, CaseIterable {
-    case mint, ocean, iris, amber, rose, snow, sage, latte
+    case mint, ocean, iris, amber, rose, carbon, pine, lagoon, violet, ember, olive, moon
+    case snow, sage, latte, sakura, mist, lilac, lemon, peach, aqua, paper
 
     struct Palette {
         let title: String
@@ -30,9 +31,23 @@ enum AppTheme: String, CaseIterable {
         case .iris: return Palette(L("すみれ", "Iris"), 0x1A1627, 0x28223B, 0xC4AEFF)
         case .amber: return Palette(L("琥珀", "Amber"), 0x1E1915, 0x312821, 0xFFC174)
         case .rose: return Palette(L("ローズ", "Rose"), 0x23161E, 0x382330, 0xFFA1BF)
+        case .carbon: return Palette(L("墨", "Ink"), 0x08090B, 0x16171A, 0xEEEEF1)
+        case .pine: return Palette(L("深緑", "Pine"), 0x0B1D16, 0x163125, 0x9AE99F)
+        case .lagoon: return Palette(L("水面", "Sea"), 0x081E24, 0x12323B, 0x55DFEA)
+        case .violet: return Palette(L("紫苑", "Violet"), 0x25142A, 0x3B2240, 0xF1AAFC)
+        case .ember: return Palette(L("夕焼け", "Ember"), 0x291714, 0x402320, 0xFF9580)
+        case .olive: return Palette(L("若草", "Lime"), 0x1A1D10, 0x2C311B, 0xD4E878)
+        case .moon: return Palette(L("月夜", "Moon"), 0x13182C, 0x212A49, 0xA8B5FF)
         case .snow: return Palette(L("スノー", "Snow"), light: true, 0xEFF3FA, 0xFFFFFF, 0x245BC1)
         case .sage: return Palette(L("セージ", "Sage"), light: true, 0xE7F1EA, 0xFAFFFB, 0x06674D)
         case .latte: return Palette(L("ラテ", "Latte"), light: true, 0xF5EDE0, 0xFFFCF6, 0x91461E)
+        case .sakura: return Palette(L("桜", "Sakura"), light: true, 0xFBE7EF, 0xFFF8FB, 0xA52A5F)
+        case .mist: return Palette(L("空", "Sky"), light: true, 0xDDEFFD, 0xF7FCFF, 0x056297)
+        case .lilac: return Palette(L("藤", "Lilac"), light: true, 0xEEE6FA, 0xFCF9FF, 0x7041A1)
+        case .lemon: return Palette(L("レモン", "Lemon"), light: true, 0xFBF3CE, 0xFFFDF0, 0x805A00)
+        case .peach: return Palette(L("桃", "Peach"), light: true, 0xFFE4D8, 0xFFF9F5, 0xA03824)
+        case .aqua: return Palette(L("アクア", "Aqua"), light: true, 0xDCF3F1, 0xF6FFFD, 0x00676F)
+        case .paper: return Palette(L("和紙", "Paper"), light: true, 0xF0F0EB, 0xFFFFFB, 0x4B5357)
         }
     }
 }
@@ -126,76 +141,101 @@ final class SurfaceStack: NSStackView, ThemeObserver {
     }
 }
 
-final class ThemePicker: NSStackView, ThemeObserver {
-    private var buttons = [AppTheme: NSButton]()
+private final class ThemeButton: NSButton {
+    let theme: AppTheme
+    init(_ theme: AppTheme) {
+        self.theme = theme
+        super.init(frame: .zero)
+        isBordered = false
+        title = theme.palette.title
+        toolTip = title
+        setAccessibilityRole(.radioButton)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { fatalError() }
 
+    override func draw(_ dirtyRect: NSRect) {
+        let palette = theme.palette
+        let selected = Style.theme == theme
+        let rect = bounds.insetBy(dx: 1, dy: 1)
+        let tile = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        (isHighlighted ? palette.surface : palette.canvas).setFill()
+        tile.fill()
+        (selected ? palette.accent : Style.border).setStroke()
+        tile.lineWidth = selected ? 2 : 1
+        tile.stroke()
+        palette.accent.setFill()
+        if selected {
+            let check = NSBezierPath()
+            check.move(to: NSPoint(x: rect.midX - 4, y: 10))
+            check.line(to: NSPoint(x: rect.midX - 1, y: 13))
+            check.line(to: NSPoint(x: rect.midX + 5, y: 7))
+            check.lineWidth = 2
+            check.lineCapStyle = .round
+            check.lineJoinStyle = .round
+            palette.accent.setStroke()
+            check.stroke()
+        } else {
+            NSBezierPath(roundedRect: NSRect(x: rect.midX - 9, y: 8, width: 18, height: 4),
+                         xRadius: 2, yRadius: 2).fill()
+        }
+        let size: CGFloat = bounds.width < 46 ? 9 : 11
+        let label = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: size, weight: .semibold),
+            .foregroundColor: palette.accent
+        ])
+        label.draw(at: NSPoint(x: floor(rect.midX - label.size().width / 2),
+                               y: floor(24 - label.size().height / 2)))
+    }
+}
+
+final class ThemePicker: NSStackView, ThemeObserver {
+    private var buttons = [ThemeButton]()
     convenience init() {
         self.init(frame: .zero)
-        orientation = .horizontal
-        spacing = 18
-        let dark = group(light: false)
-        let light = group(light: true)
-        addArrangedSubview(dark)
-        addArrangedSubview(light)
-        dark.widthAnchor.constraint(equalTo: light.widthAnchor, multiplier: 5.0 / 3).isActive = true
+        orientation = .vertical
+        alignment = .leading
+        spacing = 4
+        for light in [false, true] {
+            let row = group(light: light)
+            addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        }
         Style.observe(self)
     }
 
     private func group(light: Bool) -> NSStackView {
-        let title = Style.label(light ? L("ライト", "Light") : L("ダーク", "Dark"), size: 12, color: .secondaryLabelColor)
+        let title = Style.label(light ? L("ライト", "Light") : L("ダーク", "Dark"),
+                                size: 12, color: .secondaryLabelColor, weight: .medium)
+        title.widthAnchor.constraint(equalToConstant: 44).isActive = true
         let choices = NSStackView()
         choices.distribution = .fillEqually
         choices.spacing = 4
+        choices.setHuggingPriority(.defaultLow, for: .horizontal)
         for theme in AppTheme.allCases where theme.palette.light == light {
-            let button = NSButton(title: theme.palette.title, target: self, action: #selector(selectTheme(_:)))
-            button.isBordered = false
-            button.imagePosition = .imageAbove
-            button.font = .systemFont(ofSize: 11, weight: .medium)
-            button.heightAnchor.constraint(equalToConstant: 54).isActive = true
-            button.setAccessibilityLabel(title.stringValue + " · " + theme.palette.title)
-            buttons[theme] = button
+            let button = ThemeButton(theme)
+            button.target = self
+            button.action = #selector(selectTheme(_:))
+            button.heightAnchor.constraint(equalToConstant: 37).isActive = true
+            button.setAccessibilityLabel(title.stringValue + " · " + button.title)
             choices.addArrangedSubview(button)
+            buttons.append(button)
         }
-        let column = NSStackView(views: [title, choices])
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 4
-        choices.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        return column
+        let row = NSStackView(views: [title, choices])
+        row.spacing = 8
+        row.distribution = .fill
+        choices.trailingAnchor.constraint(equalTo: row.trailingAnchor).isActive = true
+        return row
     }
 
-    @objc private func selectTheme(_ sender: NSButton) {
-        if let theme = buttons.first(where: { $0.value === sender })?.key { Style.choose(theme) }
+    @objc private func selectTheme(_ sender: ThemeButton) {
+        Style.choose(sender.theme)
     }
 
     func applyTheme() {
-        for (value, button) in buttons {
-            let selected = value == Style.theme
-            let palette = value.palette
-            button.setAccessibilityValue(selected ? 1 : 0)
-            button.image = NSImage(size: NSSize(width: 54, height: 36), flipped: false) { _ in
-                let tile = NSBezierPath(roundedRect: NSRect(x: 2, y: 3, width: 50, height: 30), xRadius: 7, yRadius: 7)
-                palette.canvas.setFill()
-                tile.fill()
-                (selected ? Style.accent : Style.border).setStroke()
-                tile.lineWidth = selected ? 2 : 1
-                tile.stroke()
-                palette.accent.setFill()
-                NSBezierPath(roundedRect: NSRect(x: 8, y: 20, width: 18, height: 4), xRadius: 2, yRadius: 2).fill()
-                palette.accent.withAlphaComponent(0.4).setFill()
-                NSBezierPath(roundedRect: NSRect(x: 8, y: 12, width: 24, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
-                if selected {
-                    let check = NSBezierPath()
-                    check.move(to: NSPoint(x: 34, y: 19))
-                    check.line(to: NSPoint(x: 38, y: 15))
-                    check.line(to: NSPoint(x: 45, y: 23))
-                    check.lineWidth = 2.25
-                    check.lineCapStyle = .round
-                    palette.accent.setStroke()
-                    check.stroke()
-                }
-                return true
-            }
+        for button in buttons {
+            button.setAccessibilityValue(button.theme == Style.theme ? 1 : 0)
+            button.needsDisplay = true
         }
     }
 }

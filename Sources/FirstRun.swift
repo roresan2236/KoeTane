@@ -9,7 +9,7 @@ final class FirstRun: NSView {
     private let speech = NSPopUpButton()
     private let error = Style.label("", size: 12, color: .systemOrange)
     private let saveHistory = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let models = VoiceModel.allCases
+    private let models = VoiceModel.initialModels
     var onDone: (() -> Void)?
 
     init(store: VoiceStore) {
@@ -47,8 +47,8 @@ final class FirstRun: NSView {
         let index = speech.indexOfSelectedItem
         let preferred = store.settings.liveModel
         speech.removeAllItems()
-        speech.addItems(withTitles: models.map(\.languageName))
-        speech.selectItem(at: models.indices.contains(index) ? index : (models.firstIndex { $0.locale == preferred.locale } ?? 0))
+        speech.addItems(withTitles: models.map(\.title))
+        speech.selectItem(at: models.indices.contains(index) ? index : (models.firstIndex(of: preferred) ?? 0))
         for button in [recording, cancel, history] { button.title = button.shortcut.title }
         let icon = NSImageView(image: NSApp.applicationIconImage)
         icon.imageScaling = .scaleProportionallyUpOrDown
@@ -63,7 +63,7 @@ final class FirstRun: NSView {
         let brand = NSStackView(views: [icon, name])
         let locale = Style.card(L("言語", "Languages"), symbol: "globe", rows: [
             Style.row(L("表示言語", "Interface"), language),
-            Style.row(L("話す言語", "Dictation"), speech)
+            Style.row(L("リアルタイム認識", "Live recognition"), speech)
         ])
         let keys = Style.card(L("ショートカット", "Shortcuts"), symbol: "keyboard", rows: [
             Style.recordingRow(recording),

@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency ThemeO
         NSApp.appearance = Style.appearance
         Style.observe(self)
         NSApp.mainMenu = MainMenu.build()
+        #if KOETANE_RELEASE
+        voice.onIdle = { AppUpdates.shared.resumeWhenIdle() }
+        AppUpdates.shared.start { [weak voice] in voice?.isBusy ?? false }
+        #endif
         if UserDefaults.standard.bool(forKey: "configured") {
             startVoice()
         } else {

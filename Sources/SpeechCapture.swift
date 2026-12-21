@@ -5,6 +5,9 @@ import Accelerate
 
 enum VoiceModel: String, CaseIterable {
     case appleJapanese = "apple-ja"
+    #if KOETANE_HAAS
+    case haasJapanese = "haas-ja-v1.5"
+    #endif
     case appleEnglish = "apple-en"
     case appleFrench = "apple-fr"
     case appleSpanish = "apple-es"
@@ -21,16 +24,40 @@ enum VoiceModel: String, CaseIterable {
         case .appleChinese: return "zh-CN"
         case .appleGerman: return "de-DE"
         case .appleJapanese: return "ja-JP"
+        #if KOETANE_HAAS
+        case .haasJapanese: return "ja-JP"
+        #endif
         }
     }
 
     private var languageCode: String { String(locale.prefix(2)) }
     var languageName: String { Locale.koeTaneUI.localizedString(forLanguageCode: languageCode) ?? languageCode }
 
-    var title: String { "Apple  ·  " + languageName }
+    static var defaultJapanese: VoiceModel {
+        #if KOETANE_HAAS
+        if HaasEngine.isInstalled { return .haasJapanese }
+        #endif
+        return .appleJapanese
+    }
+
+    static var initialModels: [VoiceModel] {
+        let preferred = defaultJapanese
+        return [preferred] + allCases.filter { $0 != preferred && $0.usesAppleSpeech }
+    }
+
+    var usesAppleSpeech: Bool {
+        #if KOETANE_HAAS
+        return self != .haasJapanese
+        #else
+        return true
+        #endif
+    }
+
+    var title: String { (usesAppleSpeech ? "Apple" : "Haas v1.5") + "  ·  " + languageName }
 
     static func historyTitle(_ stored: String) -> String {
         if let model = VoiceModel(rawValue: stored) { return model.title }
+        if stored == "haas-ja-v1.5" { return "Haas v1.5  ·  " + appleJapanese.languageName }
         // 旧モデルの識別子・表示名は履歴を読み出すときだけ現在の言語に合わせる。
         let previousEngine = "Whisper Turbo"
         let automatic = L("言語自動判定", "Auto-detect")
@@ -58,7 +85,10 @@ enum VoiceModel: String, CaseIterable {
 
     static var availableLiveModels: [VoiceModel] {
         allCases.filter { model in
-            SFSpeechRecognizer(locale: Locale(identifier: model.locale))?.supportsOnDeviceRecognition == true
+            #if KOETANE_HAAS
+            if model == .haasJapanese { return HaasEngine.isInstalled }
+            #endif
+            return SFSpeechRecognizer(locale: Locale(identifier: model.locale))?.supportsOnDeviceRecognition == true
         }
     }
 }
@@ -66,8 +96,11 @@ enum VoiceModel: String, CaseIterable {
 /// 音声データを認識要求に渡す。オーディオスレッドとメインスレッドの共有状態を保護する。
 private final class VoiceAudioSink {
     private let lock = NSLock()
+    private var receive: ((AVAudioPCMBuffer) -> Void)?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var power: Float = 0
+
+    init(receive: ((AVAudioPCMBuffer) -> Void)? = nil) { self.receive = receive }
 
     func setRequest(_ value: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock(); defer { lock.unlock() }
@@ -79,6 +112,7 @@ private final class VoiceAudioSink {
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
         request?.append(buffer)
+        receive?(buffer)
         if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
             var rms: Float = 0
             vDSP_rmsqv(samples, vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
@@ -86,7 +120,12 @@ private final class VoiceAudioSink {
         }
     }
     func level() -> Float { lock.lock(); defer { lock.unlock() }; return power }
-    func finish() { setRequest(nil) }
+    func finish() {
+        lock.lock()
+        receive = nil
+        lock.unlock()
+        setRequest(nil)
+    }
 }
 
 /// 認識エンジンが無音後に新しい発話だけを返す場合も、それ以前の文章を保持する。
@@ -170,6 +209,10 @@ final class SpeechCapture {
     private var finishing = false
     private var generation = UUID()
     private var transcript = VoiceTranscript()
+    #if KOETANE_HAAS
+    private var haas: HaasRecording?
+    private var haasText = ""
+    #endif
     private var rollover: DispatchWorkItem?
     private var pendingRequests: [SFSpeechAudioBufferRecognitionRequest] = []
     private var finishTimeout: DispatchWorkItem?
@@ -180,20 +223,24 @@ final class SpeechCapture {
     private var vocabulary: [String] = []
 
     var level: Float { sink.level() }
-    static func authorize(_ completion: @escaping (String?) -> Void) {
-        if SFSpeechRecognizer.authorizationStatus() == .authorized,
-           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-            completion(nil)
+    static func authorize(model: VoiceModel, _ completion: @escaping (String?) -> Void) {
+        if !model.usesAppleSpeech || SFSpeechRecognizer.authorizationStatus() == .authorized {
+            authorizeMicrophone(completion)
             return
         }
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
                 guard status == .authorized else { completion(L("システム設定で KoeTane の音声認識を許可してください。", "Allow speech recognition for KoeTane in System Settings.")); return }
-                AVCaptureDevice.requestAccess(for: .audio) { allowed in
-                    DispatchQueue.main.async {
-                        completion(allowed ? nil : L("システム設定で KoeTane のマイクを許可してください。", "Allow microphone access for KoeTane in System Settings."))
-                    }
-                }
+                authorizeMicrophone(completion)
+            }
+        }
+    }
+
+    private static func authorizeMicrophone(_ completion: @escaping (String?) -> Void) {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { completion(nil); return }
+        AVCaptureDevice.requestAccess(for: .audio) { allowed in
+            DispatchQueue.main.async {
+                completion(allowed ? nil : L("システム設定で KoeTane のマイクを許可してください。", "Allow microphone access for KoeTane in System Settings."))
             }
         }
     }
@@ -201,11 +248,13 @@ final class SpeechCapture {
     func start(model: VoiceModel, microphone: String, vocabulary: [String],
                onText: @escaping (String) -> Void, onProcessing: @escaping () -> Void,
                onFinish: @escaping (String, String?) -> Void) throws {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: model.locale)),
-              recognizer.supportsOnDeviceRecognition, recognizer.isAvailable else {
-            throw NSError(domain: "VoiceInput", code: 3, userInfo: [NSLocalizedDescriptionKey: L("オンデバイスの音声認識が利用できません。", "On-device speech recognition is unavailable.")])
+        if model.usesAppleSpeech {
+            guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: model.locale)),
+                  recognizer.supportsOnDeviceRecognition, recognizer.isAvailable else {
+                throw NSError(domain: "VoiceInput", code: 3, userInfo: [NSLocalizedDescriptionKey: L("オンデバイスの音声認識が利用できません。", "On-device speech recognition is unavailable.")])
+            }
+            self.recognizer = recognizer
         }
-        self.recognizer = recognizer
         self.vocabulary = vocabulary
         self.onText = onText
         self.onFinish = onFinish
@@ -215,12 +264,40 @@ final class SpeechCapture {
         finishing = false
         do {
             try prepareInput(engine, uid: microphone)
+            #if KOETANE_HAAS
+            if model == .haasJapanese {
+                guard HaasEngine.isInstalled else {
+                    throw NSError(domain: "VoiceInput", code: 5, userInfo: [NSLocalizedDescriptionKey:
+                        L("Haas を利用できません。設定で Apple を選んでください。", "Haas is unavailable. Choose Apple in Settings.")])
+                }
+                startHaas()
+            }
+            #endif
             try startInput()
         } catch {
             cancel()
             throw error
         }
     }
+
+    #if KOETANE_HAAS
+    private func startHaas() {
+        haasText = ""
+        haas = HaasEngine.shared.record(vocabulary: vocabulary, phrase: generation) { [weak self] update in
+            guard let self, self.active else { return }
+            switch update {
+            case let .transcript(phrase, text, final):
+                guard self.generation == phrase else { return }
+                self.haasText = text
+                if final { self.complete() }
+                else { self.onText?(text) }
+            case .failed:
+                self.complete(note: L("Haas の認識が中断されました。設定で Apple に戻せます。",
+                                      "Haas recognition stopped. You can switch to Apple in Settings."))
+            }
+        }
+    }
+    #endif
 
     private func prepareInput(_ candidate: AVAudioEngine, uid: String) throws {
         let input = candidate.inputNode
@@ -235,9 +312,14 @@ final class SpeechCapture {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         // 旧マイクのタップから遅れて届いたバッファを次の認識要求に混ぜない。
-        sink = VoiceAudioSink()
-        if task == nil { beginRecognition() }
-        else { rotateRequest() }
+        if recognizer != nil {
+            sink = VoiceAudioSink()
+            if task == nil { beginRecognition() }
+            else { rotateRequest() }
+        }
+        #if KOETANE_HAAS
+        if let haas { sink = VoiceAudioSink(receive: haas.append) }
+        #endif
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [sink] buffer, _ in sink.append(buffer) }
         tapInstalled = true
         engine.prepare()
@@ -273,6 +355,27 @@ final class SpeechCapture {
             catch { complete(note: L("マイクを再開できないため録音を終了しました。", "Recording stopped because the microphone could not restart.")) }
             throw error
         }
+    }
+
+    /// カーソル移動時は認識対象だけを切り替える。マイク、タップ、音量設定には触れない。
+    func beginNewPhrase() {
+        guard active, !finishing else { return }
+        #if KOETANE_HAAS
+        if let haas {
+            generation = UUID()
+            haasText = ""
+            haas.reset(phrase: generation)
+            return
+        }
+        #endif
+        guard !transcript.text.isEmpty else { return }
+        rollover?.cancel()
+        finishTimeout?.cancel()
+        let previous = task
+        transcript = VoiceTranscript()
+        // 先に新しい要求を接続し、旧要求から遅れて届く結果は generation で除外する。
+        beginRecognition()
+        previous?.cancel()
     }
 
     private func makeRequest() -> SFSpeechAudioBufferRecognitionRequest {
@@ -380,6 +483,13 @@ final class SpeechCapture {
         finishing = true
         rollover?.cancel()
         stopEngine()
+        #if KOETANE_HAAS
+        if let haas {
+            sink.finish()
+            haas.finish()
+            return
+        }
+        #endif
         if task == nil {
             complete()
         } else if pendingRequests.isEmpty {
@@ -400,7 +510,11 @@ final class SpeechCapture {
 
     private func complete(note: String? = nil) {
         guard active else { return }
-        let captured = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = transcript.text
+        #if KOETANE_HAAS
+        if haas != nil { text = haasText }
+        #endif
+        let captured = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let callback = onFinish
         onProcessing?()
         dispose()
@@ -414,6 +528,11 @@ final class SpeechCapture {
         finishTimeout?.cancel()
         pendingRequests.removeAll()
         detachInput()
+        #if KOETANE_HAAS
+        haas?.cancel()
+        haas = nil
+        haasText = ""
+        #endif
         task?.cancel()
         task = nil
         onText = nil

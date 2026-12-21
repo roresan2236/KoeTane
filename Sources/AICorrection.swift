@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Security
 
 enum AIProvider: String, CaseIterable, Codable {
@@ -128,6 +128,31 @@ enum AIError: LocalizedError {
     }
 }
 
+/// キーチェーンから得た選択中の接続先の認証情報だけをメモリに保持する。
+/// ChatGPT の更新トークンは保持しない。
+struct CorrectionAccess {
+    let provider: AIProvider
+    let token: String
+    let expires: Date
+
+    func isValid(for provider: AIProvider, now: Date = Date()) -> Bool {
+        self.provider == provider && expires.timeIntervalSince(now) > 90
+    }
+
+    static func load(_ provider: AIProvider) async throws -> Self {
+        let vault = AICredential(provider: provider)
+        let data = try vault.read()
+        if provider == .chatGPT {
+            do {
+                let session = try await ChatGPTLogin.credentials(data)
+                if let updated = session.updated { try vault.write(updated) }
+                return Self(provider: provider, token: session.token, expires: session.expires)
+            } catch { throw AIError.login }
+        }
+        return Self(provider: provider, token: String(decoding: data, as: UTF8.self), expires: .distantFuture)
+    }
+}
+
 @MainActor
 final class AICorrection {
     static let shared = AICorrection()
@@ -137,6 +162,8 @@ final class AICorrection {
     private var catalog: [AIProvider: [AIModel]] = [:]
     private var busy = Set<AIProvider>()
     private let preference = AIModelPreference()
+    private var access: CorrectionAccess?
+    private var sessionID = UUID()
     private(set) var selection: AIChoice?
 
     private init() {
@@ -145,6 +172,15 @@ final class AICorrection {
             catalog = saved.filter { !$0.value.isEmpty && AICredential(provider: $0.key).exists() }
         }
         selection = preference.restore(from: choices)
+        for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                      NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(clearAccess), name: event, object: nil)
+        }
+    }
+
+    @objc private func clearAccess() {
+        sessionID = UUID()
+        access = nil
     }
 
     var choices: [AIChoice] {
@@ -158,12 +194,14 @@ final class AICorrection {
     func select(_ choice: AIChoice?) {
         let next = choice.flatMap { choices.contains($0) ? $0 : nil }
         guard selection != next else { return }
+        if selection?.provider != next?.provider { clearAccess() }
         selection = next
         preference.save(next)
         NotificationCenter.default.post(name: Self.selectionChanged, object: nil)
     }
 
     private func update(_ provider: AIProvider, models: [AIModel]?) {
+        if access?.provider == provider { clearAccess() }
         catalog[provider] = models
         selection = preference.restore(from: choices)
         UserDefaults.standard.set(try? JSONEncoder().encode(catalog), forKey: cacheKey)
@@ -217,17 +255,22 @@ final class AICorrection {
         }
         guard busy.insert(provider).inserted else { throw AIError.busy }
         defer { busy.remove(provider) }
-        let vault = AICredential(provider: provider)
-        let data = try vault.read()
-        let token: String
-        if provider == .chatGPT {
-            do {
-                let session = try await ChatGPTLogin.credentials(data)
-                if let updated = session.updated { try vault.write(updated) }
-                token = session.token
-            } catch { throw AIError.login }
-        } else { token = String(decoding: data, as: UTF8.self) }
+        let current = sessionID
+        let authorization: CorrectionAccess
+        if let access, access.isValid(for: provider) {
+            authorization = access
+        } else {
+            authorization = try await CorrectionAccess.load(provider)
+            try Task.checkCancellation()
+            guard current == sessionID else { throw AIError.login }
+            if selection?.provider == provider { access = authorization }
+        }
         try Task.checkCancellation()
-        return try await CorrectionAPI.correct(text, model: choice.model, provider: provider, token: token)
+        do {
+            return try await CorrectionAPI.correct(text, model: choice.model, provider: provider, token: authorization.token)
+        } catch CorrectionAPI.Failure.unauthorized {
+            clearAccess()
+            throw CorrectionAPI.Failure.unauthorized
+        }
     }
 }

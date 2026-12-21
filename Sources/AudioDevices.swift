@@ -38,9 +38,26 @@ enum AudioDevices {
         return value?.takeRetainedValue() as String?
     }
 
+    // 既に選んだマイクは UID から直接解決し、全機器の名前とストリームを列挙しない。
+    static func inputID(_ uid: String) -> AudioDeviceID? {
+        guard !uid.isEmpty else { return nil }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var identifier = uid as CFString
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        var bytes = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafePointer(to: &identifier) { pointer in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), pointer, &bytes, &id)
+        }
+        guard status == noErr, id != kAudioObjectUnknown else { return nil }
+        return id
+    }
+
     static func select(_ uid: String, on node: AVAudioInputNode) throws {
         guard !uid.isEmpty else { return }
-        guard var id = inputs().first(where: { $0.uid == uid })?.id,
+        guard var id = inputID(uid),
               let unit = node.audioUnit else {
             throw NSError(domain: "VoiceInput", code: 2, userInfo: [NSLocalizedDescriptionKey: L("選択したマイクに接続できません。", "Cannot connect to the selected microphone.")])
         }
