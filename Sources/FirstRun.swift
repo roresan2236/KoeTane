@@ -47,7 +47,13 @@ final class FirstRun: NSView {
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.widthAnchor.constraint(equalToConstant: 68).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 68).isActive = true
-        let brand = NSStackView(views: [icon, Style.label("KoeTane", size: 30, weight: .bold)])
+        let tagline = Style.label(L("声を、作品のタネに。", "Every creation starts with a voice."),
+                                  size: 13, color: Style.mint, weight: .medium)
+        let name = NSStackView(views: [Style.label("KoeTane", size: 30, weight: .bold), tagline])
+        name.orientation = .vertical
+        name.alignment = .leading
+        name.spacing = 3
+        let brand = NSStackView(views: [icon, name])
         let locale = Style.card(L("言語", "Languages"), symbol: "globe", rows: [
             Style.row(L("表示言語", "Interface"), language),
             Style.row(L("話す言語", "Dictation"), speech)
