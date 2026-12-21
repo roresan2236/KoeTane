@@ -7,8 +7,8 @@ KoeTane（こえたね）は、Mac で話した言葉をカーソル位置に入
 **[Mac 版をダウンロード](https://github.com/roresan2236/KoeTane/releases/download/v0.6.0/KoeTane-0.6.0-arm64.dmg)**　·　[使い方と権限](docs/guide.md)　·　[MIT ライセンス](LICENSE)
 
 Apple Silicon 搭載 Mac、macOS 14 以降に対応。
-macOS 15 以降は日本語モデル Haas を同梱し、初回からオフラインで使えます。
-ダウンロードは約 1.3 GB です。
+日本語モデル Haas を同梱し、macOS 15 以降なら初回からオフラインで使えます。
+ダウンロードは約 1.06 GB、インストール後は約 1.35 GB です。
 配布版は Apple 未公証です。
 
 ## 使い方
