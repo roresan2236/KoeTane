@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "KoeTane uses the selected microphone for dictation.";
+"NSSpeechRecognitionUsageDescription" = "KoeTane uses speech recognition to transcribe your voice on this Mac.";

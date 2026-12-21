@@ -17,14 +17,61 @@ enum VoiceFiles {
                                                 attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(value).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // 権限の設定を含め、失敗し得る準備をすべて済ませてから同一ディレクトリで置き換える。
+        let data = try encoder.encode(value)
+        let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: temporary, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            guard rename(temporary.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
     }
 }
 
 struct VoiceShortcut: Codable, Equatable {
     var keyCode: UInt16
     var modifiers: UInt
+    var doubleTap: Bool? = nil
+
+    func conflicts(with other: VoiceShortcut) -> Bool {
+        keyCode == other.keyCode && modifiers == other.modifiers
+    }
+
+    var isSingleCommand: Bool { isModifierOnly && flags == .command && doubleTap != true }
+
+    // 登録と実行で同じ判定を使う。修飾キーを全て離した時点を1回とする。
+    struct Gesture {
+        static let interval: TimeInterval = 0.4
+        private var chord: NSEvent.ModifierFlags = []
+        private var previous: (flags: NSEvent.ModifierFlags, time: TimeInterval)?
+        private var used = false
+
+        mutating func interrupt() {
+            previous = nil
+            used = !chord.isEmpty
+        }
+
+        mutating func update(_ input: NSEvent.ModifierFlags, at time: TimeInterval) -> VoiceShortcut? {
+            let flags = input.intersection(VoiceShortcut.modifierMask)
+            if !flags.isEmpty {
+                if !chord.isSuperset(of: flags) && !flags.isSuperset(of: chord) { interrupt() }
+                chord.formUnion(flags)
+                return nil
+            }
+            defer { chord = []; used = false }
+            guard !used, !chord.isEmpty else { return nil }
+            let repeated = previous.map {
+                $0.flags == chord && time >= $0.time && time - $0.time <= Self.interval
+            } ?? false
+            previous = repeated ? nil : (chord, time)
+            return VoiceShortcut(keyCode: UInt16.max, modifiers: chord.rawValue, doubleTap: repeated ? true : nil)
+        }
+    }
     static let modifierMask: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
     static let recording = VoiceShortcut(keyCode: 49, modifiers: NSEvent.ModifierFlags([.control, .shift]).rawValue)
     static let history = VoiceShortcut(keyCode: 9, modifiers: NSEvent.ModifierFlags([.option, .shift]).rawValue)
@@ -34,7 +81,7 @@ struct VoiceShortcut: Codable, Equatable {
     var title: String {
         let symbols: [(NSEvent.ModifierFlags, String)] = [(.control,"⌃"),(.option,"⌥"),(.shift,"⇧"),(.command,"⌘")]
         let prefix = symbols.filter { flags.contains($0.0) }.map(\.1).joined()
-        if isModifierOnly { return prefix }
+        if isModifierOnly { return doubleTap == true ? prefix + " × 2" : prefix }
         let keys: [UInt16: String] = [0:"A",1:"S",2:"D",3:"F",4:"H",5:"G",6:"Z",7:"X",8:"C",9:"V",11:"B",12:"Q",13:"W",14:"E",15:"R",16:"Y",17:"T",18:"1",19:"2",20:"3",21:"4",23:"5",22:"6",26:"7",28:"8",25:"9",29:"0",31:"O",32:"U",34:"I",35:"P",37:"L",38:"J",40:"K",45:"N",46:"M",36:"↩",48:"Tab",49:"Space",51:"⌫",53:"Esc",122:"F1",120:"F2",99:"F3",118:"F4",96:"F5",97:"F6",98:"F7",100:"F8",101:"F9",109:"F10",103:"F11",111:"F12",123:"←",124:"→",125:"↓",126:"↑"]
         return prefix + (keys[keyCode] ?? "キー\(keyCode)")
     }
@@ -56,6 +103,16 @@ enum VoicePreviewMode: String, Codable, CaseIterable {
 struct VoiceSettings: Codable {
     // 既存の設定ファイルに表示方法がなければ3行で表示する。
     var previewMode: VoicePreviewMode?
+    private var hiddenBarItems: [String]?
+    var barItems: Set<RecordingBarItem> {
+        get {
+            let hidden = (hiddenBarItems ?? []).compactMap(RecordingBarItem.init(rawValue:))
+            return Set(RecordingBarItem.allCases).subtracting(hidden)
+        }
+        set {
+            hiddenBarItems = RecordingBarItem.allCases.filter { !newValue.contains($0) }.map(\.rawValue)
+        }
+    }
     var recordingShortcut = VoiceShortcut.recording
     var historyShortcut = VoiceShortcut.history
     var microphoneUID = ""
@@ -64,12 +121,39 @@ struct VoiceSettings: Codable {
     var lastAppleModel: String?
     var startSound = "Tink"
     var stopSound = "Pop"
-    var autoPaste = true
+    var muteSpeakersDuringRecording: Bool?
+    var autoPaste = false
+    var copyToClipboard: Bool?
     var saveHistory: Bool?
+    var historyLimit: Int?
     var replacementsEnabled = true
+
+    // 設定画面と録音バーは同じモデルを切り替える。
+    @discardableResult
+    mutating func setCorrection(_ enabled: Bool, for current: VoiceModel) -> VoiceModel {
+        guard current.usesWhisper != enabled else { model = current.rawValue; return current }
+        let next: VoiceModel
+        if enabled {
+            lastAppleModel = current.rawValue
+            switch current {
+            case .appleJapanese: next = .whisperJapanese
+            case .appleEnglish: next = .whisperEnglish
+            default: next = .whisperAuto
+            }
+        } else {
+            lastWhisperModel = current.rawValue
+            switch current {
+            case .whisperJapanese: next = .appleJapanese
+            case .whisperEnglish: next = .appleEnglish
+            default: next = lastAppleModel.flatMap(VoiceModel.init(rawValue:)) ?? .appleJapanese
+            }
+        }
+        model = next.rawValue
+        return next
+    }
 }
 
-struct VoiceRecord: Codable, Identifiable {
+struct VoiceRecord: Codable, Identifiable, Equatable {
     var id = UUID()
     let date: Date
     let text: String
@@ -89,16 +173,19 @@ final class VoiceStore {
     private(set) var settings: VoiceSettings
     private(set) var replacements: [VoiceReplacement] = []
     private(set) var storageError: String?
+    private var historyReadError: Error?
 
     init() {
         settings = (try? VoiceFiles.read(VoiceSettings.self, from: VoiceFiles.settings)) ?? VoiceSettings()
         do {
+            records = try Self.readHistory()
+        } catch {
+            historyReadError = error
+            storageError = error.localizedDescription
+        }
+        do {
             if !FileManager.default.fileExists(atPath: VoiceFiles.settings.path) {
                 try VoiceFiles.write(settings, to: VoiceFiles.settings)
-            }
-            if FileManager.default.fileExists(atPath: VoiceFiles.history.path) {
-                records = try VoiceFiles.read([VoiceRecord].self, from: VoiceFiles.history)
-                records.sort { $0.date > $1.date }
             }
             if !FileManager.default.fileExists(atPath: VoiceFiles.dictionary.path) {
                 try VoiceFiles.write([VoiceReplacement](), to: VoiceFiles.dictionary)
@@ -142,21 +229,85 @@ final class VoiceStore {
     }
 
     func saveSettings(_ value: VoiceSettings) throws {
-        try VoiceFiles.write(value, to: VoiceFiles.settings)
-        settings = value
+        // 録音中などに取得した古い設定で、確認済みの保存上限を戻さない。
+        var next = value
+        next.historyLimit = settings.historyLimit
+        try VoiceFiles.write(next, to: VoiceFiles.settings)
+        settings = next
+        notify()
+    }
+
+    static func limitedHistory(_ records: [VoiceRecord], limit: Int?) -> [VoiceRecord] {
+        let newestFirst = records.sorted { $0.date > $1.date }
+        guard let limit, limit > 0, limit < newestFirst.count else { return newestFirst }
+        return Array(newestFirst.prefix(limit))
+    }
+
+    private static func readHistory() throws -> [VoiceRecord] {
+        do {
+            let saved = try VoiceFiles.read([VoiceRecord].self, from: VoiceFiles.history)
+            return limitedHistory(saved, limit: nil)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        }
+    }
+
+    // 起動後に破損・変更された履歴を古い内容で上書きしない。
+    private func checkHistory() throws {
+        if let historyReadError { throw historyReadError }
+        guard try Self.readHistory() == records else {
+            throw NSError(domain: "VoiceInput", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                L("KoeTane を再起動して変更された履歴を確認してください。",
+                  "History changed on disk. Restart KoeTane to review it.")])
+        }
+    }
+
+    func setHistoryLimit(_ limit: Int?) throws {
+        if let limit, limit < 1 {
+            throw NSError(domain: "VoiceInput", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                L("保存件数は1件以上にしてください。", "The history limit must be at least 1.")])
+        }
+        try checkHistory()
+        let retained = Self.limitedHistory(records, limit: limit)
+        var next = settings
+        next.historyLimit = limit
+        // 保存上限を書き込めないときは履歴を削除しない。
+        try VoiceFiles.write(next, to: VoiceFiles.settings)
+        if retained.count < records.count {
+            do {
+                try VoiceFiles.write(retained, to: VoiceFiles.history)
+            } catch {
+                let historyError = error
+                do {
+                    try VoiceFiles.write(settings, to: VoiceFiles.settings)
+                } catch {
+                    settings = next
+                    storageError = error.localizedDescription
+                    notify()
+                    throw error
+                }
+                throw historyError
+            }
+        }
+        settings = next
+        records = retained
+        storageError = nil
         notify()
     }
 
     func add(_ record: VoiceRecord) {
-        records.insert(record, at: 0)
         do {
-            try VoiceFiles.write(records, to: VoiceFiles.history)
+            try checkHistory()
+            let retained = Self.limitedHistory([record] + records, limit: settings.historyLimit)
+            try VoiceFiles.write(retained, to: VoiceFiles.history)
+            records = retained
             storageError = nil
         } catch { storageError = error.localizedDescription }
         notify()
     }
 
     func clearHistory() throws {
+        try checkHistory()
         try VoiceFiles.write([VoiceRecord](), to: VoiceFiles.history)
         records = []
         storageError = nil
@@ -174,4 +325,8 @@ final class VoiceStore {
     private func notify() {
         NotificationCenter.default.post(name: Self.changed, object: self)
     }
+}
+
+extension Array where Element == VoiceRecord {
+    var transcriptText: String { map(\.text).joined(separator: "\n\n") }
 }

@@ -1,21 +1,25 @@
 import AppKit
 
-final class VoiceHUD: NSObject {
+final class VoiceHUD: NSObject, ThemeObserver {
     private let panel: NSPanel
     private let preview = CodeEditorTextView(usingTextLayoutManager: false)
     private lazy var scroll = preview.embedInScrollView(frame: NSRect(x: 16, y: 43, width: 528, height: 20))
     private let settings = NSButton()
-    private let cancel = NSButton(title: L("キャンセル", "Cancel"), target: nil, action: nil)
+    private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
     private let microphone = NSPopUpButton()
-    private let correction = NSButton(checkboxWithTitle: L("補正", "Whisper"), target: nil, action: nil)
-    private let spinner = NSProgressIndicator()
-    private var processing = false
+    private let correction = RecordingToggle(title: L("補正", "Whisper"))
+    private let speaker = RecordingToggle(title: L("スピーカー ON", "Speaker on"))
+    var onSpeaker: ((Bool) -> Void)?
     var onCancel: (() -> Void)?
     var onMicrophone: ((String) -> Void)?
     var onCorrection: ((Bool) -> Void)?
     private var maxHeight: CGFloat = 500
     private var currentText = ""
     private var mode = VoicePreviewMode.three
+    private var barItems = Set(RecordingBarItem.allCases)
+    private var visibleFrame = NSRect(x: 0, y: 0, width: 960, height: 680)
+    private var showingControls = false
+    private var inlineText = false
     var onSettings: (() -> Void)?
     private let status = NSTextField(labelWithString: "")
     private let elapsed = NSTextField(labelWithString: "0:00")
@@ -24,7 +28,7 @@ final class VoiceHUD: NSObject {
     var onStop: (() -> Void)?
 
     override init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 78),
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: 78),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.isReleasedWhenClosed = false
@@ -34,13 +38,10 @@ final class VoiceHUD: NSObject {
         panel.level = .statusBar
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.appearance = NSAppearance(named: .darkAqua)
         let root = NSView()
         root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.97).cgColor
         root.layer?.cornerRadius = 20
         root.layer?.borderWidth = 1
-        root.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         panel.contentView = root
 
         scroll.drawsBackground = false
@@ -72,7 +73,7 @@ final class VoiceHUD: NSObject {
         stop.target = self
         stop.action = #selector(stopRecording)
         stop.toolTip = L("録音を停止", "Stop Recording")
-        for button in [cancel, microphone, correction] {
+        for button in [cancel, microphone, correction, speaker] {
             button.controlSize = .small
             button.target = self
         }
@@ -81,58 +82,68 @@ final class VoiceHUD: NSObject {
         microphone.action = #selector(changeMicrophone)
         microphone.setAccessibilityLabel(L("入力マイク", "Microphone"))
         microphone.cell?.lineBreakMode = .byTruncatingTail
+        speaker.action = #selector(changeSpeaker)
         correction.action = #selector(changeCorrection)
         correction.toolTip = L("オンで録音全体をWhisperで再認識します。オフではAppleの認識結果を使います。", "Enable Whisper to transcribe the full recording again. Turn it off to use the Apple transcript.")
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        spinner.frame = NSRect(x: 15, y: 14, width: 16, height: 16)
-        for view in [stop, wave, status, elapsed, scroll, settings, cancel, microphone, correction, spinner] {
+        for view in [stop, wave, status, elapsed, scroll, settings, cancel, microphone, correction, speaker] {
             root.addSubview(view)
         }
         stop.frame = NSRect(x: 10, y: 6, width: 32, height: 32)
         wave.frame = NSRect(x: 50, y: 9, width: 110, height: 26)
         status.lineBreakMode = .byTruncatingTail
+        Style.observe(self)
     }
 
-    func show(mode: VoicePreviewMode) {
-        processing = false
-        spinner.stopAnimation(nil)
-        spinner.isHidden = true
-        panel.ignoresMouseEvents = false
-        for view in [stop, wave, settings] { view.isHidden = false }
-        for view in [cancel, microphone, correction] { view.isHidden = true }
+    func applyTheme() {
+        panel.contentView?.layer?.backgroundColor = Style.surface.withAlphaComponent(0.98).cgColor
+        panel.contentView?.layer?.borderColor = Style.border.cgColor
+        wave.needsDisplay = true
+        correction.needsDisplay = true
+        speaker.needsDisplay = true
+    }
+
+    func show(mode: VoicePreviewMode, items: Set<RecordingBarItem> = Set(RecordingBarItem.allCases)) {
         self.mode = mode
+        barItems = items
+        showingControls = false
+        currentText = ""
         status.stringValue = L("準備中", "Preparing…")
-        elapsed.isHidden = false
         elapsed.stringValue = "0:00"
-        stop.isEnabled = true
+        stop.isEnabled = false
         wave.reset()
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-        if let frame = screen?.visibleFrame {
-            maxHeight = frame.height - 106
-            let width = min(560, frame.width - 32)
-            panel.setFrame(NSRect(x: frame.midX - width / 2, y: frame.minY + 24, width: width, height: 78), display: true)
-        }
-        let width = panel.frame.width
-        status.frame = NSRect(x: 174, y: 13, width: max(0, width - 358), height: 18)
-        settings.frame = NSRect(x: width - 178, y: 7, width: 108, height: 30)
-        elapsed.frame = NSRect(x: width - 62, y: 13, width: 50, height: 18)
-        update(text: "")
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        if let frame = screen?.visibleFrame { visibleFrame = frame }
+        maxHeight = visibleFrame.height - 106
+        layoutRecordingControls()
         panel.orderFrontRegardless()
     }
 
+    private func layoutRecordingControls() {
+        let layout = RecordingBarLayout(items: barItems, mode: mode, availableWidth: visibleFrame.width - 32)
+        inlineText = layout.inlineText
+        let controls: [(RecordingBarItem, NSView)] = [
+            (.wave, wave), (.elapsed, elapsed), (.cancel, cancel), (.correction, correction),
+            (.speaker, speaker), (.microphone, microphone), (.preferences, settings)
+        ]
+        for (item, view) in controls {
+            view.isHidden = !showingControls || layout.frames[item] == nil
+            if let frame = layout.frames[item] { view.frame = frame }
+        }
+        let width = layout.width
+        let symbol = barItems.isEmpty ? "mic.fill" : "stop.circle.fill"
+        stop.image = NSImage(systemSymbolName: symbol, accessibilityDescription: L("録音を停止", "Stop recording"))
+        stop.frame = NSRect(x: layout.stopX, y: 6, width: 32, height: 32)
+        status.isHidden = showingControls || width < 230 || inlineText
+        status.frame = NSRect(x: stop.frame.maxX + 10, y: 13, width: max(0, width - stop.frame.maxX - 22), height: 18)
+        panel.setFrame(NSRect(x: floor(visibleFrame.midX - width / 2), y: visibleFrame.minY + 24,
+                              width: width, height: panel.frame.height), display: false)
+        update(text: currentText)
+    }
+
     func showRecording(microphoneUID: String, useWhisper: Bool) {
-        setStatus(L("録音中", "Recording"), canStop: true)
-        let width = panel.frame.width
-        let extra: CGFloat = UserDefaults.standard.string(forKey: "uiLanguage") == "en" ? 28 : 0
-        status.frame = NSRect(x: 165, y: 13, width: 44 + extra, height: 18)
-        cancel.frame = NSRect(x: 207 + extra, y: 7, width: 82 - extra / 2, height: 30)
-        correction.frame = NSRect(x: 290 + extra / 2, y: 11, width: 52 + extra, height: 22)
-        microphone.frame = NSRect(x: 343 + 1.5 * extra, y: 8, width: max(1, width - 437 - 1.5 * extra), height: 28)
-        settings.frame = NSRect(x: width - 92, y: 7, width: 38, height: 30)
-        elapsed.frame = NSRect(x: width - 51, y: 13, width: 47, height: 18)
+        showingControls = true
+        stop.isEnabled = true
         correction.state = useWhisper ? .on : .off
         correction.isEnabled = !WhisperSetup.shared.running
         if !WhisperTranscriber.isInstalled {
@@ -142,6 +153,7 @@ final class VoiceHUD: NSObject {
             correction.title = L("補正", "Whisper")
             correction.toolTip = L("録音全体をWhisperで再認識します。", "Transcribe the full recording with Whisper.")
         }
+        layoutRecordingControls()
         microphone.removeAllItems()
         for (uid, name) in [("", L("標準マイク", "Default mic"))] + AudioDevices.inputs().map({ ($0.uid, $0.name) }) {
             let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
@@ -150,7 +162,37 @@ final class VoiceHUD: NSObject {
             if uid == microphoneUID { microphone.select(item) }
         }
         microphone.toolTip = microphone.titleOfSelectedItem
-        for view in [cancel, microphone, correction] { view.isHidden = false }
+    }
+
+    func updateSpeaker(muted: Bool, available: Bool, partial: Bool = false) {
+        speaker.isEnabled = available
+        if !available {
+            speaker.title = L("操作不可", "Unavailable")
+        } else if muted {
+            speaker.title = partial ? L("一部消音", "Partial") : L("スピーカー OFF", "Speaker off")
+        } else {
+            speaker.title = L("スピーカー ON", "Speaker on")
+        }
+        speaker.allowsMixedState = muted && partial
+        speaker.state = muted ? (partial ? .mixed : .off) : .on
+        if partial {
+            speaker.toolTip = L("消音できない出力装置があります。", "Some audio outputs cannot be muted.")
+            return
+        }
+        speaker.toolTip = available
+            ? L("今回の録音だけスピーカー音を切り替えます。", "Toggle speaker audio for this recording only.")
+            : L("この出力装置は消音に対応していません。", "This output device does not support muting.")
+    }
+
+    @objc private func changeSpeaker() { onSpeaker?(speaker.allowsMixedState || speaker.state == .on) }
+
+    func showMicrophoneError() {
+        microphone.selectedItem?.title = L("切替失敗", "Mic error")
+        let item = microphone.selectedItem
+        let name = microphone.toolTip
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak item] in
+            if let name { item?.title = name }
+        }
     }
 
     func deferCorrection() {
@@ -172,22 +214,11 @@ final class VoiceHUD: NSObject {
         if let uid = microphone.selectedItem?.representedObject as? String { onMicrophone?(uid) }
     }
 
-    func showProcessing(useWhisper: Bool) {
-        processing = true
-        panel.ignoresMouseEvents = true
-        for view in [stop, wave, scroll, settings, cancel, microphone, correction] { view.isHidden = true }
-        let frame = panel.frame
-        panel.setFrame(NSRect(x: frame.midX - 105, y: frame.minY, width: 210, height: 44), display: true)
-        status.stringValue = useWhisper ? L("Whisperで文字起こし中…", "Whisper is transcribing…") : L("文字起こしを確定中…", "Finalizing transcript…")
-        status.frame = NSRect(x: 40, y: 13, width: 162, height: 18)
-        elapsed.isHidden = true
-        spinner.isHidden = false
-        spinner.startAnimation(nil)
-    }
-
-    func setMode(_ mode: VoicePreviewMode) {
+    func setLayout(mode: VoicePreviewMode, items: Set<RecordingBarItem>) {
+        guard self.mode != mode || barItems != items else { return }
         self.mode = mode
-        if panel.isVisible && !processing { update(text: currentText) }
+        barItems = items
+        if panel.isVisible { layoutRecordingControls() }
     }
 
     func update(text: String) {
@@ -199,7 +230,8 @@ final class VoiceHUD: NSObject {
             return
         }
         guard let layout = preview.layoutManager, let container = preview.textContainer else { return }
-        let width = panel.frame.width - 32
+        let left: CGFloat = inlineText ? 46 : 16
+        let width = panel.frame.width - left - 16
         let value = text.isEmpty ? L("話してください…", "Start speaking…") : text
         let follow = scroll.documentVisibleRect.maxY >= preview.bounds.height - 3 || mode != .full
         let oldOrigin = scroll.contentView.bounds.origin
@@ -217,8 +249,9 @@ final class VoiceHUD: NSObject {
             let count = mode == .single ? 1 : 3
             height = ceil(bounds.maxY - (lines.suffix(count).first ?? 0))
         }
-        setHeight(height + 55)
-        scroll.frame = NSRect(x: 16, y: 43, width: width, height: height)
+        setHeight(inlineText ? max(44, height + 12) : height + 55)
+        let y = inlineText ? floor((panel.frame.height - height) / 2) : 43
+        scroll.frame = NSRect(x: left, y: y, width: width, height: height)
         preview.minSize = NSSize(width: 0, height: height)
         preview.setFrameSize(NSSize(width: width, height: max(height, ceil(bounds.height))))
         let bottom = max(0, preview.bounds.height - height)
@@ -235,18 +268,16 @@ final class VoiceHUD: NSObject {
     @objc private func openSettings() { onSettings?() }
 
     func update(level: Float, duration: TimeInterval) {
-        wave.push(level)
+        if !wave.isHidden { wave.push(level) }
         let seconds = Int(duration)
         elapsed.stringValue = String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
-    func setStatus(_ text: String, canStop: Bool) {
+    func setStatus(_ text: String) {
         status.stringValue = text
-        stop.isEnabled = canStop
-        if !canStop { wave.reset() }
+        stop.isEnabled = false
+        wave.reset()
     }
     func hide() {
-        spinner.stopAnimation(nil)
-        spinner.isHidden = true
         panel.orderOut(nil)
         currentText = ""
         preview.string = ""
@@ -271,7 +302,7 @@ private final class VoiceWaveform: NSView {
             let height = 3 + CGFloat(sample) * (bounds.height - 3)
             let rect = NSRect(x: CGFloat(index) * spacing + 1, y: (bounds.height - height) / 2,
                               width: max(1, spacing - 2), height: height)
-            NSColor(srgbRed: 0.65, green: 0.82, blue: 0.98, alpha: 0.85).setFill()
+            Style.accent.setFill()
             NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
         }
     }

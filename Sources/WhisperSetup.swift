@@ -10,8 +10,8 @@ final class WhisperSetup: NSObject {
 
     var title: String {
         if running { return step }
-        if failed { return L("取得失敗・再試行…", "Failed · Retry…") }
-        return WhisperTranscriber.isInstalled ? L("準備完了", "Ready") : L("ダウンロード…", "Download…")
+        if failed { return L("再試行", "Retry") }
+        return WhisperTranscriber.isInstalled ? L("ダウンロード済み", "Downloaded") : L("ダウンロード", "Download")
     }
 
     func offer(from button: NSButton) {
@@ -32,7 +32,7 @@ final class WhisperSetup: NSObject {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
     }
 
-    @objc private func start() {
+    @objc func start() {
         guard !running, !WhisperTranscriber.isInstalled else { return }
         running = true
         failed = false

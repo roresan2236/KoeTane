@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "音声入力のため、選択したマイクから音声を取得します。";
+"NSSpeechRecognitionUsageDescription" = "音声を Mac 上で文字起こしするために音声認識を使います。";

@@ -38,136 +38,226 @@ final class VoiceField: CodeEditorTextView {
     }
 }
 
-final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate {
+private final class SearchHint: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class HistorySplit: NSSplitView {
+    override var dividerThickness: CGFloat { 14 }
+    override func drawDivider(in rect: NSRect) {}
+}
+
+private final class HistoryRow: NSTableRowView {
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+    override func drawSelection(in dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 2, dy: 2)
+        Style.accent.withAlphaComponent(0.15).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
+        Style.accent.setFill()
+        NSBezierPath(roundedRect: NSRect(x: 3, y: bounds.midY - 12, width: 3, height: 24), xRadius: 1.5, yRadius: 1.5).fill()
+    }
+}
+
+private final class HistoryTable: NSTableView {
+    var onCopy: (() -> Void)?
+    @objc func copy(_ sender: Any?) { onCopy?() }
+}
+
+final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate, ThemeObserver {
     private let store: VoiceStore
-    private let table = NSTableView()
-    private let split = NSSplitView()
-    private var laidOutSplit = false
+    private let compact: Bool
+    private let table = HistoryTable()
+    private let split = HistorySplit()
     private let search = VoiceField(usingTextLayoutManager: false)
+    private let searchHint = SearchHint(labelWithString: L("履歴を検索", "Search history"))
     private let preview = CodeEditorTextView(usingTextLayoutManager: false)
-    private let detail = NSTextField(wrappingLabelWithString: "")
-    private let caption = NSTextField(labelWithString: "")
+    private let detail = Style.label("", size: 14, weight: .semibold)
+    private let source = Style.label("", size: 12, color: .secondaryLabelColor)
+    private let stats = Style.label("", size: 12, color: .secondaryLabelColor)
+    private let count = Style.label("", size: 12, weight: .medium)
     private let recordButton = NSButton()
-    private let copy = NSButton()
+    private let copyButton = NSButton()
     private let paste = NSButton()
+    private let limit = NSPopUpButton()
+    private let clear = NSButton()
     private var rows: [VoiceRecord] = []
+    private var reloading = false
     private var observer: NSObjectProtocol?
     var onRecord: (() -> Void)?
-    var onPaste: ((VoiceRecord) -> Void)?
+    var onPaste: ((String) -> Void)?
     var onEscape: (() -> Void)?
 
     init(store: VoiceStore, compact: Bool = false) {
         self.store = store
+        self.compact = compact
         super.init(frame: .zero)
-        appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.07, blue: 0.09, alpha: 1).cgColor
-        let heading = NSTextField(labelWithString: L("音声入力履歴", "Dictation History"))
-        heading.font = .systemFont(ofSize: 20, weight: .semibold)
-        let searchLabel = NSTextField(labelWithString: L("検索", "Search"))
-        searchLabel.textColor = .secondaryLabelColor
-        let searchScroll = search.field(width: 200)
-        search.delegate = self
-        search.onNavigate = { [weak self] step in self?.moveSelection(step) }
-        search.onSubmit = { [weak self] in
-            if compact { self?.pasteSelected() } else { self?.copySelected() }
-        }
-        search.onEscape = { [weak self] in self?.onEscape?() }
-        recordButton.title = L("録音開始", "Start Recording")
-        recordButton.bezelStyle = .rounded
-        recordButton.target = self
-        recordButton.action = #selector(record)
-        let header = NSStackView(views: [heading, NSView(), recordButton])
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        let searchBar = NSStackView(views: [searchLabel, searchScroll])
-        searchBar.orientation = .horizontal
-        searchBar.alignment = .centerY
-        searchBar.spacing = 10
-        caption.textColor = .secondaryLabelColor
-        caption.font = .systemFont(ofSize: 11)
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("history"))
-        column.resizingMask = .autoresizingMask
-        table.addTableColumn(column)
-        table.headerView = nil
-        table.rowHeight = 58
-        table.intercellSpacing = NSSize(width: 0, height: 2)
-        table.usesAlternatingRowBackgroundColors = false
-        table.backgroundColor = .clear
-        table.selectionHighlightStyle = .regular
-        table.dataSource = self
-        table.delegate = self
-        table.target = self
-        table.doubleAction = compact ? #selector(pasteSelected) : #selector(copySelected)
-        let list = NSScrollView()
-        list.documentView = table
-        list.hasVerticalScroller = true
-        list.drawsBackground = false
-        list.borderType = .noBorder
-        let previewScroll = preview.embedInScrollView(frame: NSRect(x: 0, y: 0, width: 350, height: 300))
-        preview.isEditable = false
-        preview.isSelectable = true
-        preview.font = .systemFont(ofSize: 15)
-        preview.textContainerInset = NSSize(width: 12, height: 10)
-        preview.backgroundColor = NSColor(srgbRed: 0.09, green: 0.105, blue: 0.13, alpha: 1)
-        preview.textColor = .labelColor
-        detail.font = .systemFont(ofSize: 12)
-        detail.textColor = .secondaryLabelColor
-        let previewLayout = NSStackView(views: [detail, previewScroll])
-        previewLayout.orientation = .vertical
-        previewLayout.alignment = .leading
-        previewLayout.spacing = 12
-        detail.widthAnchor.constraint(equalTo: previewLayout.widthAnchor).isActive = true
-        previewScroll.widthAnchor.constraint(equalTo: previewLayout.widthAnchor).isActive = true
+        let header = makeHeader()
+        let list = makeList()
+        let reader = makeReader()
         split.isVertical = true
-        split.dividerStyle = .thin
         split.addArrangedSubview(list)
-        split.addArrangedSubview(previewLayout)
+        split.addArrangedSubview(reader)
+        let initialWidth = list.widthAnchor.constraint(equalTo: split.widthAnchor, multiplier: 0.36)
+        initialWidth.priority = NSLayoutConstraint.Priority(260)
+        initialWidth.isActive = true
         split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
         split.setHoldingPriority(.defaultLow, forSubviewAt: 1)
-        list.widthAnchor.constraint(greaterThanOrEqualToConstant: 145).isActive = true
-        previewLayout.widthAnchor.constraint(greaterThanOrEqualToConstant: 130).isActive = true
-        copy.title = L("コピー", "Copy")
-        copy.target = self
-        copy.action = #selector(copySelected)
-        paste.title = L("貼り付け ↵", "Paste ↵")
-        paste.target = self
-        paste.action = #selector(pasteSelected)
-        let footer = NSStackView(views: compact ? [caption, NSView(), copy, paste] : [caption, NSView(), copy])
-        footer.orientation = .horizontal
-        footer.alignment = .centerY
-        footer.spacing = 10
-        let stack = NSStackView(views: [header, searchBar, split, footer])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        header.translatesAutoresizingMaskIntoConstraints = false
+        split.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
+        addSubview(split)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 18),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            header.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            searchBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            split.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            footer.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            split.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+            header.topAnchor.constraint(equalTo: topAnchor, constant: compact ? 12 : 16),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
+            split.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 18),
+            split.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            split.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -22),
+            list.widthAnchor.constraint(greaterThanOrEqualToConstant: 190),
+            reader.widthAnchor.constraint(greaterThanOrEqualToConstant: 345)
         ])
-        split.setContentHuggingPriority(.defaultLow, for: .vertical)
         observer = NotificationCenter.default.addObserver(forName: VoiceStore.changed, object: store, queue: .main) { [weak self] _ in self?.reload() }
+        Style.observe(self)
         reload()
     }
 
     required init?(coder: NSCoder) { fatalError() }
     deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
 
-    override func layout() {
-        super.layout()
-        if !laidOutSplit, split.bounds.width >= 420 {
-            laidOutSplit = true
-            split.setPosition(split.bounds.width * 0.36, ofDividerAt: 0)
+    func applyTheme() {
+        layer?.backgroundColor = Style.canvas.cgColor
+        count.textColor = Style.accent
+        if compact { window?.backgroundColor = Style.canvas }
+        table.setNeedsDisplay(table.bounds)
+        table.enumerateAvailableRowViews { row, _ in row.needsDisplay = true }
+        search.insertionPointColor = Style.accent
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if compact { window?.backgroundColor = Style.canvas }
+    }
+
+    private func makeHeader() -> NSStackView {
+        let heading = Style.label(L("音声入力履歴", "Dictation History"), size: 21, weight: .semibold)
+        let limitTitle = Style.label(L("保存上限", "Keep"), size: 12, color: .secondaryLabelColor)
+        limit.target = self
+        limit.action = #selector(changeLimit)
+        limit.setAccessibilityLabel(limitTitle.stringValue)
+        for n in [50, 100, 300, 500, 1000, 0] {
+            limit.addItem(withTitle: n == 0 ? L("無制限", "All") : L("\(n) 件", "\(n)"))
+            limit.lastItem?.tag = n
         }
+        clear.title = L("全消去…", "Clear All…")
+        clear.bezelStyle = .rounded
+        clear.target = self
+        clear.action = #selector(clearAll)
+        recordButton.title = L("録音開始", "Start Recording")
+        recordButton.bezelStyle = .rounded
+        recordButton.target = self
+        recordButton.action = #selector(record)
+        recordButton.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: nil)
+        recordButton.imagePosition = .imageLeading
+        let bar = NSStackView(views: [heading, count, NSView(), limitTitle, limit, clear, recordButton])
+        bar.alignment = .centerY
+        bar.spacing = 8
+        return bar
+    }
+
+    private func container(_ views: [NSView], inset: CGFloat, spacing: CGFloat) -> SurfaceStack {
+        let box = SurfaceStack()
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+        box.spacing = spacing
+        for view in views {
+            box.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: box.widthAnchor, constant: -2 * inset).isActive = true
+        }
+        Style.observe(box)
+        return box
+    }
+
+    private func makeList() -> NSView {
+        let searchScroll = search.field(width: 150)
+        searchScroll.drawsBackground = false
+        searchScroll.borderType = .noBorder
+        search.drawsBackground = false
+        search.textContainerInset = NSSize(width: 0, height: 7)
+        search.textColor = .labelColor
+        search.setAccessibilityLabel(L("履歴を検索", "Search history"))
+        search.delegate = self
+        search.onNavigate = { [weak self] step in self?.moveSelection(step) }
+        search.onSubmit = { [weak self] in self?.useSelection() }
+        search.onEscape = { [weak self] in self?.onEscape?() }
+        let icon = NSImageView(image: NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil) ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        searchHint.textColor = .secondaryLabelColor
+        let searchBar = NSStackView(views: [icon, searchScroll])
+        searchBar.edgeInsets = NSEdgeInsets(top: 2, left: 10, bottom: 0, right: 6)
+        searchBar.spacing = 3
+        searchBar.alignment = .centerY
+        searchHint.translatesAutoresizingMaskIntoConstraints = false
+        searchBar.addSubview(searchHint)
+        searchHint.leadingAnchor.constraint(equalTo: searchScroll.leadingAnchor, constant: 5).isActive = true
+        searchHint.centerYAnchor.constraint(equalTo: searchScroll.centerYAnchor).isActive = true
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("history"))
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.style = .plain
+        table.headerView = nil
+        table.rowHeight = 62
+        table.intercellSpacing = .zero
+        table.backgroundColor = .clear
+        table.allowsMultipleSelection = true
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(useSelection)
+        table.onCopy = { [weak self] in self?.copySelected() }
+        let list = NSScrollView()
+        list.documentView = table
+        list.hasVerticalScroller = true
+        list.autohidesScrollers = true
+        list.drawsBackground = false
+        list.borderType = .noBorder
+        return container([searchBar, separator(), list], inset: 10, spacing: 8)
+    }
+
+    private func separator() -> NSView {
+        let line = NSBox()
+        line.boxType = .separator
+        return line
+    }
+
+    private func makeReader() -> NSView {
+        let scroll = preview.embedInScrollView(frame: NSRect(x: 0, y: 0, width: 310, height: 90))
+        scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+        preview.isEditable = false
+        preview.isSelectable = true
+        preview.drawsBackground = false
+        preview.textContainer?.lineFragmentPadding = 0
+        preview.textContainerInset = NSSize(width: 0, height: 2)
+        detail.lineBreakMode = .byTruncatingTail
+        source.lineBreakMode = .byTruncatingTail
+        stats.lineBreakMode = .byTruncatingTail
+        stats.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let metadata = NSStackView(views: [detail, source])
+        metadata.orientation = .vertical
+        metadata.spacing = 7
+        metadata.alignment = .leading
+        for label in [detail, source] { label.widthAnchor.constraint(equalTo: metadata.widthAnchor).isActive = true }
+        copyButton.title = L("コピー", "Copy")
+        copyButton.target = self
+        copyButton.action = #selector(copySelected)
+        paste.target = self
+        paste.action = #selector(pasteSelected)
+        let footer = NSStackView(views: compact ? [stats, NSView(), copyButton, paste] : [stats, NSView(), copyButton])
+        footer.alignment = .centerY
+        return container([metadata, separator(), scroll, separator(), footer], inset: 20, spacing: 14)
     }
 
     func focusSearch() {
@@ -181,80 +271,156 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func reload() {
-        let selected = selectedRecord?.id
+        let selected = Set(selection.map(\.id))
+        reloading = true
         rows = store.search(search.string)
         table.reloadData()
-        if !rows.isEmpty {
-            let index = selected.flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
-            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-            table.scrollRowToVisible(index)
-        }
-        caption.stringValue = store.storageError.map { L("保存エラー: ", "Storage error: ") + $0 } ?? L("\(rows.count) 件", "Entries · \(rows.count)")
+        var indexes = IndexSet(rows.indices.filter { selected.contains(rows[$0].id) })
+        if indexes.isEmpty && !rows.isEmpty { indexes.insert(0) }
+        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        if let first = indexes.first { table.scrollRowToVisible(first) }
+        reloading = false
+        let total = store.records.count
+        count.stringValue = search.string.isEmpty ? L("\(total) 件", "\(total) saved") : "\(rows.count) / \(total)"
+        clear.isEnabled = total > 0
+        limit.selectItem(withTag: store.settings.historyLimit ?? 0)
+        paste.title = store.settings.autoPaste ? L("貼り付け ↵", "Paste ↵") : L("コピーして戻る ↵", "Copy & return ↵")
         updatePreview()
     }
 
-    func textDidChange(_ notification: Notification) { reload() }
+    func textDidChange(_ notification: Notification) {
+        searchHint.isHidden = !search.string.isEmpty
+        reload()
+    }
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { HistoryRow() }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let record = rows[row]
-        let title = NSTextField(labelWithString: record.text.components(separatedBy: .newlines).joined(separator: " "))
-        title.font = .systemFont(ofSize: 13, weight: .medium)
-        title.lineBreakMode = .byTruncatingTail
-        let sub = NSTextField(labelWithString: record.date.formatted(.dateTime.month().day().hour().minute()) + "  ·  " + record.source)
-        sub.font = .systemFont(ofSize: 11)
-        sub.textColor = .secondaryLabelColor
-        sub.lineBreakMode = .byTruncatingTail
+        let title = Style.label(String(record.text.prefix(150)).components(separatedBy: .newlines).joined(separator: " "), weight: .medium)
+        let sub = Style.label(record.date.formatted(.dateTime.month().day().hour().minute()) + "   ·   " + record.source,
+                              size: 11, color: .secondaryLabelColor)
         let stack = NSStackView(views: [title, sub])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 5
+        stack.spacing = 6
         let cell = NSTableCellView()
         stack.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(stack)
+        for label in [title, sub] {
+            label.lineBreakMode = .byTruncatingTail
+            label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
-            stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            title.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
-            sub.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor)
+            stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -12),
+            stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
         ])
         return cell
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) { updatePreview() }
-    private var selectedRecord: VoiceRecord? {
-        let row = table.selectedRow
-        return rows.indices.contains(row) ? rows[row] : nil
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        if !reloading { updatePreview() }
     }
+
+    private var selection: [VoiceRecord] {
+        table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0] : nil }
+    }
+
     private func updatePreview() {
-        guard let record = selectedRecord else {
-            detail.stringValue = L("録音した文章がここに表示されます。", "Your transcripts will appear here.")
+        let chosen = selection
+        copyButton.isEnabled = !chosen.isEmpty
+        paste.isEnabled = !chosen.isEmpty
+        guard let first = chosen.first else {
+            detail.stringValue = rows.isEmpty && !search.string.isEmpty ? L("該当する履歴がありません", "No matching transcripts") : L("音声入力履歴", "Dictation History")
+            source.stringValue = store.records.isEmpty ? L("録音した文章がここに表示されます。", "Your transcripts will appear here.") : L("左の一覧から履歴を選択してください。", "Select an entry from the list.")
             preview.string = ""
-            copy.isEnabled = false
-            paste.isEnabled = false
+            stats.stringValue = store.storageError ?? ""
             return
         }
-        detail.stringValue = record.date.formatted(date: .abbreviated, time: .shortened) +
-            L("  ·  \(record.text.count) 文字  ·  \(Int(record.duration)) 秒\n", "  ·  \(record.text.count) chars  ·  \(Int(record.duration)) s\n") + record.model + "  ·  " + record.source
-        preview.string = record.text
-        copy.isEnabled = true
-        paste.isEnabled = true
+        if chosen.count == 1 {
+            detail.stringValue = first.date.formatted(date: .abbreviated, time: .shortened)
+            source.stringValue = first.source + "    ·    " + first.model
+        } else {
+            detail.stringValue = L("\(chosen.count) 件を選択中", "\(chosen.count) selected")
+            source.stringValue = L("⌘C で上から順にまとめてコピー", "⌘C copies these entries from top to bottom")
+        }
+        let text = chosen.transcriptText
+        let duration = Int(chosen.reduce(0) { $0 + $1.duration })
+        let seconds = String(format: "%d:%02d", duration / 60, duration % 60)
+        let total = chosen.reduce(0) { $0 + $1.text.count }
+        stats.stringValue = store.storageError ?? L("\(total) 文字   ·   \(seconds)", "\(total) chars   ·   \(seconds)")
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 5
+        style.paragraphSpacing = 6
+        preview.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.labelColor, .paragraphStyle: style
+        ]))
+        preview.setSelectedRange(NSRange(location: 0, length: 0))
+        preview.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }
+
     private func moveSelection(_ step: Int) {
         guard !rows.isEmpty else { return }
         let row = max(0, min(rows.count - 1, table.selectedRow + step))
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         table.scrollRowToVisible(row)
     }
+
     @objc private func record() { onRecord?() }
     @objc private func copySelected() {
-        guard let record = selectedRecord else { return }
+        let text = selection.transcriptText
+        guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(record.text, forType: .string)
-        caption.stringValue = L("コピーしました", "Copied")
+        if NSPasteboard.general.setString(text, forType: .string) {
+            stats.stringValue = L("\(selection.count) 件コピー済み", "Copied · \(selection.count)")
+        }
+    }
+    @objc private func useSelection() {
+        if compact { pasteSelected() } else { copySelected() }
     }
     @objc private func pasteSelected() {
-        guard let record = selectedRecord else { return }
-        onPaste?(record)
+        let text = selection.transcriptText
+        if !text.isEmpty { onPaste?(text) }
+    }
+
+    @objc private func changeLimit() {
+        let tag = limit.selectedTag()
+        let newLimit = tag == 0 ? nil : tag
+        limit.selectItem(withTag: store.settings.historyLimit ?? 0)
+        let removed = max(0, store.records.count - (newLimit ?? store.records.count))
+        let save = { [weak self] in
+            do { try self?.store.setHistoryLimit(newLimit) }
+            catch { self?.stats.stringValue = error.localizedDescription }
+        }
+        if removed == 0 { save(); return }
+        confirm(L("古い履歴を \(removed) 件消去しますか？", "Delete the \(removed) oldest entries?"),
+                info: L("最新の \(tag) 件を残します。消去した履歴は元に戻せません。", "Only the \(tag) newest entries will remain. This cannot be undone."), action: save)
+    }
+
+    @objc private func clearAll() {
+        let n = store.records.count
+        confirm(L("履歴 \(n) 件をすべて消去しますか？", "Delete all \(n) entries?"),
+                info: L("検索結果以外の履歴も消去します。元に戻せません。", "This includes entries outside the search results. This cannot be undone.")) { [weak self] in
+            do { try self?.store.clearHistory() }
+            catch { self?.stats.stringValue = error.localizedDescription }
+        }
+    }
+
+    private func confirm(_ title: String, info: String, action: @escaping () -> Void) {
+        guard let window else { return }
+        let ids = store.records.map(\.id)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        alert.addButton(withTitle: L("キャンセル", "Cancel"))
+        alert.addButton(withTitle: L("消去", "Delete")).hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self] result in
+            guard let self, result == .alertSecondButtonReturn else { return }
+            guard ids == self.store.records.map(\.id) else {
+                self.stats.stringValue = L("履歴が変わりました。もう一度お試しください。", "History changed. Please try again.")
+                return
+            }
+            action()
+        }
     }
 }

@@ -1,26 +1,31 @@
 import AppKit
 import Carbon
 
-/// キー入力の見張りを1か所にまとめる。機能ごとに見張りを足さず、ここに受け手を登録する。
-/// 他のアプリでの入力を受け取るには、KoeTane のアクセシビリティの許可が要る。
 final class KeyEventHub {
     static let shared = KeyEventHub()
 
-    private var handlers: [(NSEvent) -> Void] = []
-    private var started = false
+    private var monitors: [Any] = []
     private var hotKeyHandler: EventHandlerRef?
     private var hotKeys: [UInt32: (EventHotKeyRef, () -> Void)] = [:]
     private var nextHotKey: UInt32 = 1
-    private var localConsumers: [(NSEvent) -> Bool] = []
 
-    func subscribe(_ handler: @escaping (NSEvent) -> Void) {
-        handlers.append(handler)
-        startIfNeeded()
+    func monitorModifiers(_ handler: @escaping (NSEvent) -> Void) {
+        stopMonitoringModifiers()
+        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handler) {
+            monitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { event in
+            handler(event)
+            return event
+        }) {
+            monitors.append(local)
+        }
     }
 
-    func consumeLocal(_ handler: @escaping (NSEvent) -> Bool) {
-        localConsumers.append(handler)
-        startIfNeeded()
+    func stopMonitoringModifiers() {
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
     }
 
     /// OS に登録するショートカットは、別のアプリに文字を送らずに使える。
@@ -64,24 +69,5 @@ final class KeyEventHub {
     private func shortcutError(_ status: OSStatus) -> NSError {
         NSError(domain: "KoeTaneHotKey", code: Int(status),
                 userInfo: [NSLocalizedDescriptionKey: L("ショートカットを登録できません。他のアプリで使用されている可能性があります。", "Shortcut unavailable. Another application may be using it.")])
-    }
-
-    private func startIfNeeded() {
-        guard !started else { return }
-        started = true
-        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
-        NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.dispatch(event)
-        }
-        // 全体の見張りには KoeTane 自身の窓への入力が届かないので、別に見張る
-        NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            if self?.localConsumers.contains(where: { $0(event) }) == true { return nil }
-            self?.dispatch(event)
-            return event
-        }
-    }
-
-    private func dispatch(_ event: NSEvent) {
-        handlers.forEach { $0(event) }
     }
 }

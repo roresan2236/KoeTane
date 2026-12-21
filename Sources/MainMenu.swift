@@ -1,7 +1,5 @@
 import AppKit
 
-/// KoeTane のメニュー。メニューバーには出ないが、メニューに無いショートカットは macOS が入力欄に渡さない。
-/// Cmd+V が効かないと、手での貼り付けも、音声入力アプリの結果の貼り付けも入らない。
 enum MainMenu {
     static func build() -> NSMenu {
         let mainMenu = NSMenu()
@@ -30,6 +28,19 @@ enum MainMenu {
 
     private static func appMenu() -> NSMenu {
         let menu = NSMenu(title: "KoeTane")
+        menu.addItem(withTitle: L("KoeTane について", "About KoeTane"),
+                     action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        if UserDefaults.standard.bool(forKey: "configured") {
+            menu.addItem(withTitle: L("設定…", "Settings…"), action: #selector(AppDelegate.openPreferences), keyEquivalent: ",")
+            menu.addItem(.separator())
+        }
+        menu.addItem(withTitle: L("KoeTane を隠す", "Hide KoeTane"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = menu.addItem(withTitle: L("ほかを隠す", "Hide Others"),
+                                      action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        menu.addItem(withTitle: L("すべてを表示", "Show All"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: L("KoeTane を終了", "Quit KoeTane"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return menu
     }

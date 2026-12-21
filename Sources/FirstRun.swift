@@ -48,7 +48,7 @@ final class FirstRun: NSView {
         icon.widthAnchor.constraint(equalToConstant: 68).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 68).isActive = true
         let tagline = Style.label(L("声を、作品のタネに。", "Every creation starts with a voice."),
-                                  size: 13, color: Style.mint, weight: .medium)
+                                  size: 13, color: Style.accent, weight: .medium)
         let name = NSStackView(views: [Style.label("KoeTane", size: 30, weight: .bold), tagline])
         name.orientation = .vertical
         name.alignment = .leading
@@ -59,7 +59,7 @@ final class FirstRun: NSView {
             Style.row(L("話す言語", "Dictation"), speech)
         ])
         let keys = Style.card(L("ショートカット", "Shortcuts"), symbol: "keyboard", rows: [
-            Style.row(L("録音開始・停止", "Start / stop recording"), recording),
+            Style.recordingRow(recording),
             Style.row(L("履歴を開く", "Open history"), history)
         ])
         saveHistory.title = L("文字起こしの履歴をこのMacに保存する", "Save transcripts on this Mac")
@@ -67,7 +67,7 @@ final class FirstRun: NSView {
         button.bezelStyle = .rounded
         button.controlSize = .large
         button.keyEquivalent = "\r"
-        button.bezelColor = .systemTeal
+        button.bezelColor = Style.accent
         let stack = NSStackView(views: [brand, locale, keys, saveHistory, error, button])
         stack.orientation = .vertical
         stack.alignment = .centerX
@@ -84,12 +84,12 @@ final class FirstRun: NSView {
     }
 
     @objc private func save() {
-        guard recording.shortcut != history.shortcut else {
+        guard !recording.shortcut.conflicts(with: history.shortcut) else {
             error.stringValue = L("異なるキーを設定してください。", "Choose two different shortcuts.")
             return
         }
-        guard ![recording, history].contains(where: { $0.shortcut.isModifierOnly && $0.shortcut.flags == .command }) else {
-            error.stringValue = L("⌘ とほかのキーを組み合わせてください。", "Combine Command with another key.")
+        guard ![recording, history].contains(where: { $0.shortcut.isSingleCommand }) else {
+            error.stringValue = L("⌘ は2回押すか、ほかのキーと組み合わせてください。", "Double-tap ⌘ or combine it with another key.")
             return
         }
         var settings = store.settings

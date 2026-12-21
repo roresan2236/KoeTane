@@ -4,8 +4,10 @@
 <dict>
   <key>CFBundleIdentifier</key>
   <string>io.github.roresan2236.KoeTane</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleVersion</key><string>7</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>ja</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>CFBundleName</key>
   <string>KoeTane</string>
   <key>CFBundleExecutable</key>
@@ -15,7 +17,7 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.3.4</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>音声入力のため、選択したマイクから音声を取得します。</string>
   <key>NSSpeechRecognitionUsageDescription</key>
