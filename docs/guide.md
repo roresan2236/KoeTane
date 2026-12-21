@@ -9,7 +9,7 @@
 
 使える認識言語は Mac のオンデバイス対応状況により異なります。
 
-1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.3.4-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.3.5-arm64.dmg` をダウンロードします。
 2. DMG を開き、`KoeTane.app` を `アプリケーション` にドラッグして起動します。
 3. 初回起動時に表示言語、音声認識の言語、録音と履歴のショートカット、履歴保存の有無を選んで `使い始める` を押します。
 4. 初めて録音するときに `音声認識` と `マイク` を許可します。
@@ -24,10 +24,10 @@ macOS が起動を制限する場合があります。
 <details>
 <summary>ダウンロードしたファイルの整合性を確認する</summary>
 
-同じリリースの `KoeTane-0.3.4-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
+同じリリースの `KoeTane-0.3.5-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
 
 ```sh
-shasum -a 256 -c KoeTane-0.3.4-arm64.dmg.sha256
+shasum -a 256 -c KoeTane-0.3.5-arm64.dmg.sha256
 ```
 
 `OK` と表示されれば、ファイルの内容が配布元のチェックサムと一致しています。

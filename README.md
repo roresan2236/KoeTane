@@ -1,10 +1,10 @@
-[![KoeTane — 声を、作品のタネに。Mac版をダウンロード](docs/banner.png)](https://github.com/roresan2236/KoeTane/releases/download/v0.3.4/KoeTane-0.3.4-arm64.dmg)
+[![KoeTane — 声を、作品のタネに。Mac版をダウンロード](docs/banner.png)](https://github.com/roresan2236/KoeTane/releases/download/v0.3.5/KoeTane-0.3.5-arm64.dmg)
 
 KoeTane（こえたね）は、Mac で話した言葉をカーソル位置に入力する無料アプリです。
 音声は Mac 内で処理します。
 広告・利用制限・アカウント登録はありません。
 
-**[Mac 版をダウンロード](https://github.com/roresan2236/KoeTane/releases/download/v0.3.4/KoeTane-0.3.4-arm64.dmg)**　·　[使い方と権限](docs/guide.md)　·　[MIT ライセンス](LICENSE)
+**[Mac 版をダウンロード](https://github.com/roresan2236/KoeTane/releases/download/v0.3.5/KoeTane-0.3.5-arm64.dmg)**　·　[使い方と権限](docs/guide.md)　·　[MIT ライセンス](LICENSE)
 
 Apple Silicon 搭載 Mac、macOS 14 以降に対応。
 配布版は Apple 未公証です。
