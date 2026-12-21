@@ -50,18 +50,49 @@ enum VoiceModel: String, CaseIterable {
 struct VoiceAudioPart {
     let samples: Data
     let sampleRate: Double
+
+    // マイク切り替え前後の各区間を、Whisper のモノラル 16 kHz に揃える。
+    func resampled() -> Data? {
+        let stride = MemoryLayout<Float>.size
+        let count = samples.count / stride
+        guard count > 0, count < Int(UInt32.max), sampleRate > 0 else { return nil }
+        if sampleRate == 16000 { return samples }
+        let capacity = ceil(Double(count) * 16000 / sampleRate) + 512
+        guard capacity < Double(UInt32.max),
+              let source = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let target = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
+              let converter = AVAudioConverter(from: source, to: target),
+              let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: UInt32(count)),
+              let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: UInt32(capacity)),
+              let src = input.floatChannelData?[0], let dst = output.floatChannelData?[0] else { return nil }
+        input.frameLength = UInt32(count)
+        samples.copyBytes(to: UnsafeMutableRawBufferPointer(start: src, count: count * stride))
+        var sent = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, flag in
+            if sent { flag.pointee = .endOfStream; return nil }
+            sent = true
+            flag.pointee = .haveData
+            return input
+        }
+        guard status != .error, output.frameLength > 0 else { return nil }
+        return Data(bytes: dst, count: Int(output.frameLength) * stride)
+    }
 }
 
 enum WhisperTranscriber {
-    static let python = VoiceFiles.directory.appendingPathComponent("whisper-env/bin/python")
+    static let environment = VoiceFiles.directory.appendingPathComponent("whisper-env")
+    static let python = environment.appendingPathComponent("bin/python")
     static var modelURL: URL? {
-        let root = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots")
-        return (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))?
-            .first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("weights.safetensors").path) })
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb")
+        return ["config.json", "weights.safetensors"].allSatisfy {
+            FileManager.default.isReadableFile(atPath: url.appendingPathComponent($0).path)
+        } ? url : nil
     }
     static var isInstalled: Bool {
-        FileManager.default.isExecutableFile(atPath: python.path) && modelURL != nil
+        FileManager.default.fileExists(atPath: environment.appendingPathComponent(".ready").path)
+            && FileManager.default.isExecutableFile(atPath: python.path) && modelURL != nil
     }
 
     static func transcribe(_ parts: [VoiceAudioPart], model: VoiceModel, completion: @escaping (String?) -> Void) {
@@ -69,15 +100,9 @@ enum WhisperTranscriber {
             guard let modelURL else { DispatchQueue.main.async { completion(nil) }; return }
             let task = Process()
             task.executableURL = python
-            let formats = parts.map { "\(Int($0.sampleRate)):\($0.samples.count)" }
             task.arguments = ["-I", "-c", """
-                import sys, subprocess, numpy as np, webrtcvad
-                chunks = []
-                for fmt in sys.argv[3:]:
-                    rate, size = fmt.split(':')
-                    pcm = subprocess.run(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", rate, "-ac", "1", "-i", "pipe:0", "-ar", "16000", "-f", "f32le", "pipe:1"], input=sys.stdin.buffer.read(int(size)), check=True, stdout=subprocess.PIPE).stdout
-                    chunks.append(np.frombuffer(pcm, dtype=np.float32))
-                samples = np.concatenate(chunks)
+                import sys, numpy as np, webrtcvad
+                samples = np.frombuffer(sys.stdin.buffer.read(), dtype=np.float32).copy()
                 vad = webrtcvad.Vad(2)
                 voiced = 0
                 for pos in range(0, len(samples)-319, 320):
@@ -92,9 +117,9 @@ enum WhisperTranscriber {
                 import mlx_whisper
                 result = mlx_whisper.transcribe(samples, path_or_hf_repo=sys.argv[1], language=sys.argv[2] or None, verbose=None)
                 print(result['text'].strip())
-                """, modelURL.path, model == .whisperJapanese ? "ja" : (model == .whisperEnglish ? "en" : "")] + formats
+                """, modelURL.path, model == .whisperJapanese ? "ja" : (model == .whisperEnglish ? "en" : "")]
             var env = ["HOME": FileManager.default.homeDirectoryForCurrentUser.path]
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = "/usr/bin:/bin"
             env["HF_HUB_DISABLE_TELEMETRY"] = "1"
             env["HF_HUB_OFFLINE"] = "1"
             task.environment = env
@@ -108,12 +133,17 @@ enum WhisperTranscriber {
                 try task.run()
                 let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: timeout)
-                for part in parts { try? input.fileHandleForWriting.write(contentsOf: part.samples) }
+                var failed = false
+                for part in parts {
+                    guard let audio = part.resampled() else { failed = true; break }
+                    do { try input.fileHandleForWriting.write(contentsOf: audio) }
+                    catch { failed = true; break }
+                }
                 try? input.fileHandleForWriting.close()
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 task.waitUntilExit()
                 timeout.cancel()
-                if task.terminationStatus == 0 {
+                if !failed && task.terminationStatus == 0 {
                     text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             } catch { }

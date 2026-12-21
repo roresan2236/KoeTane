@@ -1,25 +1,55 @@
-#!/bin/zsh
+#!/bin/zsh -f
+# アプリからの実行時、標準出力には進捗を表す行だけを出す。
 set -euo pipefail
-[[ $(uname -m) == arm64 ]] || { echo "Apple Silicon が必要です"; exit 1; }
-for tool in uv ffmpeg; do
-  command -v "$tool" >/dev/null || { echo "先に brew install uv ffmpeg を実行してください"; exit 1; }
-done
 umask 077
-venv="$HOME/Library/Application Support/KoeTane/whisper-env"
-if [[ ! -x "$venv/bin/python" ]]; then
-  uv venv --python 3.11 "$venv"
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[[ $(uname -m) == arm64 ]] || { echo "Apple Silicon required" >&2; exit 1; }
+requirements="${0:A:h}/requirements.txt"
+base="$HOME/Library/Application Support/KoeTane"
+envDir="$base/whisper-env"
+revision=a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb
+model="$HOME/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots/$revision"
+mkdir -p "$base" "$model"
+stage=$(mktemp -d "$base/setup.XXXXXXXX")
+
+# 検証に成功したファイルだけをキャッシュに置く。
+fetch() {
+  local url="$1" dest="$2" digest="$3" temp
+  if [[ -f "$dest" ]] && [[ $(shasum -a 256 < "$dest") == "$digest  -" ]]; then
+    return 0
+  fi
+  temp=$(mktemp "$dest.XXXXXXXX")
+  curl -q --fail --silent --show-error --location --proto '=https' --retry 2 --connect-timeout 30 --speed-time 60 --speed-limit 1024 --output "$temp" "$url"
+  [[ $(shasum -a 256 < "$temp") == "$digest  -" ]] || { echo "SHA-256 mismatch: ${dest:t}" >&2; exit 1; }
+  mv -f "$temp" "$dest"
+}
+
+echo runtime
+archive="$base/uv-0.14.0.tar.gz"
+fetch https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-apple-darwin.tar.gz "$archive" 9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1
+tar -xzf "$archive" -C "$stage" --strip-components 1 uv-aarch64-apple-darwin/uv
+export UV_PYTHON_INSTALL_DIR="$base/python" UV_CACHE_DIR="$base/uv-cache" UV_NO_CONFIG=1
+"$stage/uv" venv --managed-python --python 3.11.18 "$stage/venv" >&2
+
+echo packages
+"$stage/uv" pip install --python "$stage/venv/bin/python" --require-hashes --only-binary :all: -r "$requirements" >&2
+
+echo model
+repo="https://huggingface.co/mlx-community/whisper-large-v3-turbo/resolve/$revision"
+fetch "$repo/config.json" "$model/config.json" b34fc29e4e11e0a25e812775dd67f4dd16fc2c8eb43d28ae25ff7d660ecb6379
+fetch "$repo/weights.safetensors" "$model/weights.safetensors" 951ed3fc1203e6a62467abb2144a96ce7eafca8fa77e3704fdb8635ff3e7f8a6
+
+echo verify
+HF_HUB_OFFLINE=1 "$stage/venv/bin/python" -I -c 'import mlx_whisper, webrtcvad, numpy' >&2
+touch "$stage/venv/.ready"
+# 仮想環境の絶対パスを維持し、旧環境は切り替え後も残す。
+ln -s "$stage/venv" "$stage/active"
+if [[ -e "$envDir" || -L "$envDir" ]]; then
+  mv "$envDir" "$stage/previous"
 fi
-uv pip install --python "$venv/bin/python" "mlx-whisper==0.4.3" "webrtcvad-wheels==2.0.14.post1"
-HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1 "$venv/bin/python" -I - <<'PY'
-from pathlib import Path
-from huggingface_hub import snapshot_download
-import mlx_whisper, webrtcvad
-snapshot_download(
-    repo_id="mlx-community/whisper-large-v3-turbo",
-    revision="a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
-    cache_dir=Path.home() / ".cache/huggingface/hub",
-    allow_patterns=["config.json", "weights.safetensors"],
-    token=False,
-)
-print("KoeTane の設定を開き直して、認識モデルを選んでください。")
-PY
+if ! mv "$stage/active" "$envDir"; then
+  if [[ -e "$stage/previous" || -L "$stage/previous" ]]; then
+    mv "$stage/previous" "$envDir"
+  fi
+  exit 1
+fi

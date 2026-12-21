@@ -66,6 +66,7 @@ final class VoicePreferencesView: NSView {
     private let history = ShortcutCaptureButton()
     private let microphone = NSPopUpButton()
     private let model = NSPopUpButton()
+    private let setup = NSButton()
     private let previewMode = NSPopUpButton()
     private let startSound = NSPopUpButton()
     private let stopSound = NSPopUpButton()
@@ -123,9 +124,13 @@ final class VoicePreferencesView: NSView {
             Style.row(L("録音開始・停止", "Start / stop recording"), recording),
             Style.row(L("履歴を開く", "Open history"), history)
         ])
+        setup.target = self
+        setup.action = #selector(installWhisper)
+        setup.bezelStyle = .rounded
         let audio = Style.card(L("入力と表示", "Input & display"), symbol: "waveform", rows: [
             Style.row(L("マイク", "Microphone"), micRow),
             Style.row(L("認識モデル・言語", "Model & language"), model),
+            Style.row(L("Whisper 補正", "Whisper"), setup),
             Style.row(L("録音中の文字表示", "Live transcript"), previewMode),
             Style.row(L("表示言語", "Interface language"), language)
         ])
@@ -199,7 +204,13 @@ final class VoicePreferencesView: NSView {
         catch { message.stringValue = L("履歴を消去できませんでした", "Could not clear history") }
     }
 
+    @objc private func installWhisper() {
+        WhisperSetup.shared.offer(from: setup)
+    }
+
     @objc func refresh() {
+        setup.title = WhisperSetup.shared.title
+        setup.isEnabled = !WhisperSetup.shared.running && !WhisperTranscriber.isInstalled
         let settings = store.settings
         recording.shortcut = settings.recordingShortcut
         history.shortcut = settings.historyShortcut

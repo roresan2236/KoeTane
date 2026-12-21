@@ -31,9 +31,24 @@ final class VoiceInput: NSObject {
     private var capturingShortcut = false
     private var toastID = UUID()
     var onOpenSettings: (() -> Void)?
+    private var canCorrect = false
     private var failedShortcut = false
 
     func start() {
+        WhisperSetup.shared.onChange = { [weak self] in
+            guard let self else { return }
+            self.workspace?.preferences.refresh()
+            let setup = WhisperSetup.shared
+            self.menuItem.button?.toolTip = "Whisper · " + setup.title
+            if self.state == .recording {
+                self.refreshRecordingControls()
+            } else if !setup.running && self.state == .idle {
+                let text = setup.failed
+                    ? L("Whisper の準備に失敗しました。設定から再試行できます。", "Whisper setup failed. Retry in Settings.")
+                    : L("Whisper の準備ができました。録音バーの「補正」で使えます。", "Whisper is ready. Enable it on the recording bar.")
+                self.showToast(text, text: "")
+            }
+        }
         hud.onSettings = { [weak self] in self?.openSettings() }
         hud.onStop = { [weak self] in self?.toggleRecording() }
         hud.onCancel = { [weak self] in self?.cancelRecording() }
@@ -168,6 +183,10 @@ final class VoiceInput: NSObject {
         target = NSWorkspace.shared.frontmostApplication
         recordingSettings = store.settings
         recordingModel = VoiceModel(rawValue: recordingSettings.model) ?? .appleJapanese
+        canCorrect = WhisperTranscriber.isInstalled
+        if !canCorrect && recordingModel.usesWhisper {
+            recordingModel = recordingModel == .whisperEnglish ? .appleEnglish : .appleJapanese
+        }
         state = .authorizing
         hud.show(mode: recordingSettings.previewMode ?? .three)
         hud.setStatus(L("マイクの準備中", "Preparing microphone…"), canStop: false)
@@ -212,6 +231,7 @@ final class VoiceInput: NSObject {
     private func refreshRecordingControls() {
         guard state == .recording else { return }
         hud.showRecording(microphoneUID: recordingSettings.microphoneUID, useWhisper: recordingModel.usesWhisper)
+        if !canCorrect && WhisperTranscriber.isInstalled { hud.deferCorrection() }
     }
 
     private func changeCorrection(_ enabled: Bool) {

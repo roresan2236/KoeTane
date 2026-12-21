@@ -9,7 +9,7 @@
 
 使える認識言語は Mac のオンデバイス対応状況により異なります。
 
-1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.1.0-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.2.0-arm64.dmg` をダウンロードします。
 2. DMG を開き、`KoeTane.app` を `アプリケーション` にドラッグして起動します。
 3. 初回起動時に表示言語、音声認識の言語、録音と履歴のショートカット、履歴保存の有無を選んで `使い始める` を押します。
 4. 初めて録音するときに `音声認識` と `マイク` を許可します。
@@ -22,10 +22,10 @@ macOS が起動を制限する場合があります。
 <details>
 <summary>ダウンロードしたファイルの整合性を確認する</summary>
 
-同じリリースの `KoeTane-0.1.0-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
+同じリリースの `KoeTane-0.2.0-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
 
 ```sh
-shasum -a 256 -c KoeTane-0.1.0-arm64.dmg.sha256
+shasum -a 256 -c KoeTane-0.2.0-arm64.dmg.sha256
 ```
 
 `OK` と表示されれば、ファイルの内容が配布元のチェックサムと一致しています。
@@ -49,20 +49,16 @@ shasum -a 256 -c KoeTane-0.1.0-arm64.dmg.sha256
 <a id="whisper"></a>
 ## Whisper を追加する（任意）
 
-録音バーの `補正` をオンにすると、Apple のリアルタイム表示を使いながら、停止後に録音全体を Mac 上の Whisper で再認識します。
-長い文章の入力に便利です。
-待ち時間を短くしたいときは `補正` をオフにします。
+1. 録音バーの `補正` または `設定` → `Whisper 補正` を押します。
+2. `ダウンロードを開始` を選びます。モデル（約1.6 GB）と実行環境のために、4 GB 程度の空き容量を確保してください。準備中も Apple の音声認識を使えます。
+3. 準備ができたら、次の録音で `補正` をオンにします。
 
-[Homebrew](https://brew.sh/ja/) と、このリポジトリのソースが必要です。
-ソースのルートで次のコマンドを実行します。
+オンにすると、録音停止後に Mac 上で録音全体を再認識します。
+速さを優先する場合はオフのままにできます。
+取得に失敗したら、ネットワークと空き容量を確認し、設定から再試行してください。
 
-```sh
-brew install uv ffmpeg
-zsh Scripts/setup-whisper.sh
-```
-
-セットアップ時に Python 環境、関連パッケージ、[Whisper large-v3-turbo の MLX 版](https://huggingface.co/mlx-community/whisper-large-v3-turbo) をダウンロードします。
-完了したら設定を開き直し、認識モデルで Whisper を選んでください。
+セットアップ時のみ、GitHub、PyPI、Hugging Face などから uv、Python、依存パッケージ、[Whisper のモデル](https://huggingface.co/mlx-community/whisper-large-v3-turbo) を取得します。
+モデルは `~/.cache/huggingface/hub`、実行環境は `~/Library/Application Support/KoeTane/` に保存されます。
 
 ## プライバシー
 

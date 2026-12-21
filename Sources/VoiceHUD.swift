@@ -134,7 +134,14 @@ final class VoiceHUD: NSObject {
         settings.frame = NSRect(x: width - 92, y: 7, width: 38, height: 30)
         elapsed.frame = NSRect(x: width - 51, y: 13, width: 47, height: 18)
         correction.state = useWhisper ? .on : .off
-        correction.isEnabled = WhisperTranscriber.isInstalled
+        correction.isEnabled = !WhisperSetup.shared.running
+        if !WhisperTranscriber.isInstalled {
+            correction.toolTip = WhisperSetup.shared.title
+            correction.title = WhisperSetup.shared.running ? L("準備中", "Setup…") : L("補正", "Whisper")
+        } else {
+            correction.title = L("補正", "Whisper")
+            correction.toolTip = L("録音全体をWhisperで再認識します。", "Transcribe the full recording with Whisper.")
+        }
         microphone.removeAllItems()
         for (uid, name) in [("", L("標準マイク", "Default mic"))] + AudioDevices.inputs().map({ ($0.uid, $0.name) }) {
             let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
@@ -146,8 +153,21 @@ final class VoiceHUD: NSObject {
         for view in [cancel, microphone, correction] { view.isHidden = false }
     }
 
+    func deferCorrection() {
+        correction.isEnabled = false
+        correction.title = L("次回", "Next")
+        correction.toolTip = L("次の録音から補正を利用できます。", "Whisper is available from the next recording.")
+    }
+
     @objc private func cancelRecording() { onCancel?() }
-    @objc private func changeCorrection() { onCorrection?(correction.state == .on) }
+    @objc private func changeCorrection() {
+        if correction.state == .on && !WhisperTranscriber.isInstalled {
+            correction.state = .off
+            WhisperSetup.shared.offer(from: correction)
+            return
+        }
+        onCorrection?(correction.state == .on)
+    }
     @objc private func changeMicrophone() {
         if let uid = microphone.selectedItem?.representedObject as? String { onMicrophone?(uid) }
     }

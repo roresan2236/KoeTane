@@ -6,6 +6,7 @@ stage=$(mktemp -d build/stage.XXXXXX)
 app="$stage/KoeTane.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/KoeTane.iconset"
 plutil -lint Info.plist
+cp Scripts/setup-whisper.sh Scripts/requirements.txt "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/"
 swift Scripts/Icon.swift "$stage/KoeTane.iconset"
 iconutil -c icns "$stage/KoeTane.iconset" -o "$app/Contents/Resources/KoeTane.icns"
