@@ -261,7 +261,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
             return
         }
         speaker.toolTip = available
-            ? L("今回の録音だけスピーカー音を切り替えます。", "Toggle speaker audio for this recording only.")
+            ? L("スピーカー音を切り替え、次回以降の録音にも適用します。", "Toggle speaker audio for this and future recordings.")
             : L("この出力装置は消音に対応していません。", "This output device does not support muting.")
     }
 

@@ -93,6 +93,8 @@ final class ShortcutCaptureButton: NSButton {
 
 final class VoicePreferencesView: NSView, ThemeObserver {
     private let store: VoiceStore
+    private let scroll = NSScrollView()
+    var heightToFit: CGFloat { (scroll.documentView?.frame.height ?? 0) - scroll.contentSize.height }
     private let recording = ShortcutCaptureButton()
     private let cancel = ShortcutCaptureButton()
     private let history = ShortcutCaptureButton()
@@ -257,8 +259,8 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
         for card in stack.arrangedSubviews { card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
-        let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         let document = VoiceFlippedView(frame: NSRect(x: 0, y: 0, width: 660, height: 760))
         document.translatesAutoresizingMaskIntoConstraints = false
@@ -275,7 +277,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 30),
             stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -30),
             stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 15),
-            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -25)
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -15)
         ])
     }
 
@@ -383,6 +385,10 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         catch { showMessage(L("履歴を消去できませんでした", "Could not clear history")) }
     }
 
+    func refreshSpeakerSetting() {
+        muteSpeakers.state = store.settings.muteSpeakersDuringRecording == true ? .on : .off
+    }
+
     @objc func refresh() {
         refreshAIConnections()
         refreshPermission()
@@ -410,7 +416,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             popup.addItems(withTitles: sounds.map { $0.isEmpty ? L("なし", "None") : $0 })
             popup.selectItem(at: sounds.firstIndex(of: sound) ?? 0)
         }
-        muteSpeakers.state = settings.muteSpeakersDuringRecording == true ? .on : .off
+        refreshSpeakerSetting()
         saveHistory.state = settings.saveHistory == false ? .off : .on
         clipboard.state = settings.copyToClipboard == false ? .off : .on
         autoPaste.state = settings.autoPaste ? .on : .off

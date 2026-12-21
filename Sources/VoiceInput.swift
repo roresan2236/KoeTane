@@ -52,11 +52,7 @@ final class VoiceInput: NSObject {
         hud.onCancel = { [weak self] in self?.cancelRecording() }
         hud.onAISelection = { AICorrection.shared.select($0) }
         speaker.onChange = { [weak self] in self?.refreshSpeaker() }
-        hud.onSpeaker = { [weak self] enabled in
-            guard let self, self.state == .recording else { return }
-            self.speaker.setMuted(!enabled)
-            self.refreshSpeaker()
-        }
+        hud.onSpeaker = { [weak self] enabled in self?.changeSpeaker(enabled: enabled) }
         hud.onPause = { [weak self] in self?.pauseForEditing() ?? false }
         hud.onResume = { [weak self] in self?.resumeAtSelection() }
         hud.onConfirm = { [weak self] in self?.confirmEdits() }
@@ -405,6 +401,21 @@ final class VoiceInput: NSObject {
         finishRecording(text: edited.text, note: nil)
     }
 
+    private func changeSpeaker(enabled: Bool) {
+        guard state == .recording else { return }
+        speaker.setMuted(!enabled)
+        refreshSpeaker()
+        // 録音バーでの明示的な操作だけを保存する。Mac の音量変更や機器の切り替えでは上書きしない。
+        var settings = store.settings
+        settings.muteSpeakersDuringRecording = !enabled
+        do {
+            try store.saveSettings(settings)
+            workspace?.preferences.refreshSpeakerSetting()
+        } catch {
+            menuItem.button?.toolTip = L("スピーカーの設定を保存できませんでした。", "Couldn’t save the speaker setting.")
+        }
+    }
+
     private func refreshSpeaker() {
         guard state == .recording else { return }
         hud.updateSpeaker(muted: speaker.isMuted, available: speaker.isAvailable, partial: speaker.isPartial)
@@ -722,6 +733,28 @@ final class VoiceWorkspace: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
     @objc private func tabChanged() { select(tabs.selectedSegment) }
+
+    /// 初回表示では設定の実寸に合わせる。手動リサイズやタブの切り替えでは変更しない。
+    func fitSettings(in window: NSWindow, visibleFrame: NSRect) {
+        guard !window.styleMask.contains(.fullScreen) else { return }
+        var frame = window.frame
+        func requiredHeight() -> CGFloat {
+            window.layoutIfNeeded()
+            layoutSubtreeIfNeeded()
+            return ceil(window.frame.height + preferences.heightToFit)
+        }
+        var height = requiredHeight()
+        if height > visibleFrame.height && frame.width < 840 && visibleFrame.width >= 840 {
+            frame.size.width = min(960, visibleFrame.width)
+            frame.origin.x = min(max(visibleFrame.minX, window.frame.midX - frame.width / 2), visibleFrame.maxX - frame.width)
+            window.setFrame(frame, display: false)
+            height = requiredHeight()
+        }
+        frame.size.height = min(height, visibleFrame.height)
+        frame.origin.y = min(max(visibleFrame.minY, window.frame.midY - frame.height / 2), visibleFrame.maxY - frame.height)
+        window.setFrame(frame.integral, display: true)
+    }
+
     func select(_ index: Int) {
         tabs.selectedSegment = index
         history.isHidden = index != 0

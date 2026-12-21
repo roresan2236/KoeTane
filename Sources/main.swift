@@ -4,7 +4,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency ThemeObserver {
     let voice = VoiceInput()
     private lazy var window: NSWindow = {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 1052),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 860),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "KoeTane"
@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency ThemeO
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         if let frame = screen?.visibleFrame {
             let width = min(960, frame.width)
-            let height = min(1080, frame.height)
+            let height = min(window.frame.height, frame.height)
             window.setFrame(NSRect(x: frame.midX - width / 2, y: frame.midY - height / 2,
                                    width: width, height: height), display: false)
         }
@@ -67,8 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency ThemeO
 
     private func showSettings() {
         let workspace = voice.makeWorkspace()
-        if window.contentView !== workspace { window.contentView = workspace }
+        let firstDisplay = window.contentView !== workspace
+        if firstDisplay { window.contentView = workspace }
         workspace.select(1)
+        if firstDisplay, let screen = window.screen ?? NSScreen.main {
+            workspace.fitSettings(in: window, visibleFrame: screen.visibleFrame)
+        }
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
