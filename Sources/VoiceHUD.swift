@@ -26,6 +26,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
     private let resume = RecordingButton(title: "")
     private let confirm = RecordingButton(title: "", toggle: true)
     private var insertionIndex: Int?
+    private var previewOffset: Int?
+    private var lastSecond = 0
     private var isEditing: Bool { panel.editing }
     private var maxHeight: CGFloat = 500
     private var currentText = ""
@@ -148,6 +150,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
         currentText = ""
         setAIChoices([])
         status.stringValue = L("準備中", "Preparing…")
+        lastSecond = 0
         elapsed.stringValue = "0:00"
         micIcon.isEnabled = false
         wave.reset()
@@ -175,11 +178,11 @@ final class VoiceHUD: NSObject, ThemeObserver {
         }
         let width = layout.width
         micIcon.isHidden = showingControls && !barItems.isEmpty
-        status.isHidden = showingControls || width < 230 || inlineText
+        status.isHidden = showingControls || width < 230 || inlineText || (currentText.isEmpty && mode != .hidden)
         status.frame = NSRect(x: micIcon.frame.maxX + 10, y: 13, width: max(0, width - micIcon.frame.maxX - 22), height: 18)
         panel.setFrame(NSRect(x: floor(visibleFrame.midX - width / 2), y: visibleFrame.minY + 24,
                               width: width, height: panel.frame.height), display: false)
-        update(text: currentText, insertion: insertionIndex)
+        update(text: currentText, insertion: insertionIndex, forceLayout: true)
     }
 
     func setAIChoices(_ choices: [AIChoice], selected: AIChoice? = nil) {
@@ -297,7 +300,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
 
     private func expandEditor() {
         guard isEditing else { return }
-        let draft = DictationDraft.fromPreview(preview.string, selection: preview.selectedRange(), fullText: currentText)
+        let draft = DictationDraft.fromPreview(preview.string, selection: preview.selectedRange(), fullText: currentText, start: previewOffset)
         preview.resetCursors()
         preview.string = draft.text
         preview.undoManager?.removeAllActions()
@@ -378,7 +381,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
         if panel.isVisible && !isEditing { layoutRecordingControls() }
     }
 
-    func showProcessing(_ phase: CorrectionPhase, twoSteps: Bool, transcript: String? = nil) {
+    func showProcessing(_ choice: AIChoice, transcript: String? = nil) {
         showingControls = false
         for view in [micIcon, wave, status, elapsed, settings, cancel, microphone, speaker, aiPicker] {
             view.isHidden = true
@@ -389,11 +392,11 @@ final class VoiceHUD: NSObject, ThemeObserver {
         } else if currentText.isEmpty {
             preview.string = ""
         }
-        processing.show(phase, twoSteps: twoSteps, width: panel.frame.width, inline: inlineText)
+        processing.show(choice, width: panel.frame.width, inline: inlineText)
     }
 
-    func update(text: String, keepingHeight: Bool = false, insertion: Int? = nil) {
-        guard !isEditing else { return }
+    func update(text: String, keepingHeight: Bool = false, insertion: Int? = nil, forceLayout: Bool = false) {
+        guard !isEditing, forceLayout || insertion != insertionIndex || text != currentText else { return }
         insertionIndex = insertion
         currentText = text
         scroll.hasVerticalScroller = mode == .full
@@ -405,10 +408,18 @@ final class VoiceHUD: NSObject, ThemeObserver {
         guard let layout = preview.layoutManager, let container = preview.textContainer else { return }
         let left: CGFloat = inlineText ? 46 : 16
         let width = panel.frame.width - left - 16
-        let value = text.isEmpty ? L("話してください…", "Start speaking…") : text
+        let placeholder = showingControls ? L("話してください…", "Start speaking…") : L("マイクの準備中…", "Preparing microphone…")
+        let value = text.isEmpty ? placeholder : text
         let follow = scroll.documentVisibleRect.maxY >= preview.bounds.height - 3 || mode != .full
         let oldOrigin = scroll.contentView.bounds.origin
-        preview.string = mode == .full || insertion != nil ? value : String(value.suffix(512))
+        if mode == .full {
+            previewOffset = nil
+            preview.string = value
+        } else {
+            let fragment = TranscriptPreview(value, insertion: insertion)
+            previewOffset = fragment.offset
+            preview.string = fragment.text
+        }
         preview.setFrameSize(NSSize(width: width, height: 1))
         container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         layout.ensureLayout(for: container)
@@ -430,10 +441,12 @@ final class VoiceHUD: NSObject, ThemeObserver {
         preview.setFrameSize(NSSize(width: width, height: max(height, ceil(bounds.height))))
         let bottom = max(0, preview.bounds.height - height)
         var yOffset = follow ? bottom : min(oldOrigin.y, bottom)
-        if let insertion, insertion > 0, insertion <= value.utf16.count {
-            let glyph = layout.glyphIndexForCharacter(at: insertion - 1)
+        if let insertion, insertion > 0, insertion < value.utf16.count {
+            let glyph = layout.glyphIndexForCharacter(at: insertion - (previewOffset ?? 0) - 1)
             let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             yOffset = min(bottom, max(0, line.midY - height / 2))
+        } else if insertion == 0 {
+            yOffset = 0
         }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: yOffset))
         scroll.reflectScrolledClipView(scroll.contentView)
@@ -450,6 +463,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
     func update(level: Float, duration: TimeInterval) {
         if !wave.isHidden { wave.push(level) }
         let seconds = Int(duration)
+        guard !elapsed.isHidden, lastSecond != seconds else { return }
+        lastSecond = seconds
         elapsed.stringValue = String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
     func setStatus(_ text: String) {
@@ -480,12 +495,14 @@ private final class VoiceWaveform: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         let spacing = bounds.width / CGFloat(samples.count)
+        let path = NSBezierPath()
         for (index, sample) in samples.enumerated() {
             let height = 3 + CGFloat(sample) * (bounds.height - 3)
             let rect = NSRect(x: CGFloat(index) * spacing + 1, y: (bounds.height - height) / 2,
                               width: max(1, spacing - 2), height: height)
-            Style.accent.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
+            path.appendRoundedRect(rect, xRadius: 1.5, yRadius: 1.5)
         }
+        Style.accent.setFill()
+        path.fill()
     }
 }

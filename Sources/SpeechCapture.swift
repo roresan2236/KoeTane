@@ -92,39 +92,70 @@ private final class VoiceAudioSink {
 /// 認識エンジンが無音後に新しい発話だけを返す場合も、それ以前の文章を保持する。
 struct VoiceTranscript {
     private var committed = ""
-    private var previousPhrases: [String] = []
+    private var previousPhrases = ""
+    private var prefix = ""
     private var draft = ""
+    private var lastStart: TimeInterval = 0
     private var lastEnd: TimeInterval = 0
 
     var text: String {
-        committed + (previousPhrases + [draft]).joined(separator: "\n")
+        committed + previousPhrases + prefix + draft
     }
 
-    mutating func update(_ value: String, start: TimeInterval, end: TimeInterval) {
-        guard !value.isEmpty else { return }
-        let nextUtterance = lastEnd > 0 && start >= lastEnd - 0.05
+    // Apple が区間の途中から結果を返したら、重なる文字を二重に入れずに冒頭だけを残す。
+    private func displacedPrefix(by value: String, timed: Bool) -> Substring? {
+        let minimum = timed ? 2 : 4
+        let head = value.prefix(minimum)
+        guard head.count == minimum else { return nil }
+        var search = draft.dropFirst()
+        while let start = search.range(of: head)?.lowerBound {
+            let suffix = draft[start...]
+            if value.hasPrefix(suffix) { return draft[..<start] }
+            search = draft[draft.index(after: start)...]
+        }
+        return nil
+    }
+
+    @discardableResult
+    mutating func update(_ value: String, start: TimeInterval, end: TimeInterval) -> Bool {
+        guard !value.isEmpty else { return false }
+        let nextUtterance = lastEnd > 0 && start >= lastEnd - 0.05 && start > lastStart
+        let advanced = start > lastStart + 0.1
+        let untimed = end == 0 || lastEnd == 0 || (start == 0 && lastStart == 0)
         let clockRestarted = end > 0 && end + 2 < lastEnd && !draft.hasPrefix(value)
-        // Apple が時刻を返さず、無音の後に短い別の文から認識を始める場合がある。
-        let lostPrefix = draft.count >= 6 && value.count * 2 <= draft.count
-            && !value.hasPrefix(draft.prefix(2))
-        if let first = previousPhrases.first, value.hasPrefix(first), !nextUtterance {
-            // 一時的に短くなった結果が全文に戻った場合は重複させない。
-            previousPhrases.removeAll()
-        } else if !draft.isEmpty, !value.hasPrefix(draft), nextUtterance || clockRestarted || lostPrefix {
-            if lostPrefix && draft.hasSuffix(value) && !nextUtterance {
-                previousPhrases.append(String(draft.dropLast(value.count)))
-            } else {
-                previousPhrases.append(draft)
+        lastStart = start
+        lastEnd = end
+        if value == draft && !nextUtterance { return false }
+
+        if !previousPhrases.isEmpty && !nextUtterance && value.hasPrefix(previousPhrases.prefix { $0 != "\n" }) {
+            previousPhrases = ""
+            prefix = ""
+        } else if !prefix.isEmpty && !nextUtterance && value.hasPrefix(prefix) {
+            prefix = ""
+        } else if !draft.isEmpty && (nextUtterance || !value.hasPrefix(draft)) {
+            if !nextUtterance, advanced || untimed, let leading = displacedPrefix(by: value, timed: advanced) {
+                prefix += leading
+            } else if nextUtterance || clockRestarted || (untimed && startsNewPhrase(value)) {
+                previousPhrases += prefix + draft + "\n"
+                prefix = ""
             }
         }
         draft = value
-        lastEnd = end
+        return true
+    }
+
+    private func startsNewPhrase(_ value: String) -> Bool {
+        guard !value.hasPrefix(draft.prefix(2)) else { return false }
+        if let last = draft.last, "。！？.!?".contains(last), !value.hasSuffix(draft.suffix(3)) { return true }
+        return draft.count >= 6 && value.count * 2 <= draft.count
     }
 
     mutating func commit() {
         if !draft.isEmpty { committed = text + "\n" }
-        previousPhrases.removeAll()
+        previousPhrases = ""
+        prefix = ""
         draft = ""
+        lastStart = 0
         lastEnd = 0
     }
 }
@@ -150,6 +181,11 @@ final class SpeechCapture {
 
     var level: Float { sink.level() }
     static func authorize(_ completion: @escaping (String?) -> Void) {
+        if SFSpeechRecognizer.authorizationStatus() == .authorized,
+           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            completion(nil)
+            return
+        }
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
                 guard status == .authorized else { completion(L("システム設定で KoeTane の音声認識を許可してください。", "Allow speech recognition for KoeTane in System Settings.")); return }
@@ -266,9 +302,9 @@ final class SpeechCapture {
                 if let result {
                     let best = result.bestTranscription
                     let last = best.segments.last
-                    self.transcript.update(best.formattedString, start: best.segments.first?.timestamp ?? 0,
-                                           end: (last?.timestamp ?? 0) + (last?.duration ?? 0))
-                    self.onText?(self.transcript.text)
+                    let changed = self.transcript.update(best.formattedString,
+                        start: best.segments.first?.timestamp ?? 0, end: (last?.timestamp ?? 0) + (last?.duration ?? 0))
+                    if changed { self.onText?(self.transcript.text) }
                 }
                 if result?.isFinal == true || error != nil {
                     self.finishSegment(error: error)

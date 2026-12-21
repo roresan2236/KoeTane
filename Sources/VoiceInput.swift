@@ -33,7 +33,6 @@ final class VoiceInput: NSObject {
     private var recordingModel = VoiceModel.appleJapanese
     private var correctionTask: Task<Void, Never>?
     private var pendingAI: AIChoice?
-    private var correctionPhase: CorrectionPhase?
     private var timer: Timer?
     private var sound: NSSound?
     private let speaker = RecordingSpeaker()
@@ -96,11 +95,9 @@ final class VoiceInput: NSObject {
 
     @objc private func connectionsChanged() {
         if state.canCancel { refreshAIChoices() }
-        if let pendingAI, !AICorrection.shared.choices.contains(pendingAI) {
+        if correctionTask == nil, let pendingAI, !AICorrection.shared.choices.contains(pendingAI) {
             self.pendingAI = nil
-            if state == .finishing, let correctionPhase {
-                hud.showProcessing(correctionPhase, twoSteps: false)
-            }
+            if state == .finishing { hud.hide() }
         }
     }
 
@@ -252,6 +249,7 @@ final class VoiceInput: NSObject {
             if state.canCancel || state == .authorizing {
                 hud.cancelShortcut = settings.cancelShortcut
                 hud.setLayout(mode: settings.previewMode ?? .three, items: settings.barItems)
+                if state == .recording { scheduleMeter(for: settings.barItems) }
             }
         } catch {
             for id in new.values { KeyEventHub.shared.unregisterHotKey(id) }
@@ -316,7 +314,6 @@ final class VoiceInput: NSObject {
         do {
             let mute = state == .editing ? muteOnResume : store.settings.muteSpeakersDuringRecording == true
             speaker.begin(mute: mute)
-            if !mute { play(recordingSettings.startSound) }
             try engine.start(model: recordingModel,
                              microphone: recordingSettings.microphoneUID,
                              vocabulary: vocabulary, onText: { [weak self] text in
@@ -334,14 +331,10 @@ final class VoiceInput: NSObject {
             }
             startedAt = Date()
             state = .recording
+            if !mute { play(recordingSettings.startSound) }
             refreshAIChoices()
             refreshRecordingControls()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let capture = self.capture else { return }
-                    self.hud.update(level: capture.level, duration: self.recordedDuration + Date().timeIntervalSince(self.startedAt))
-                }
-            }
+            scheduleMeter(for: store.settings.barItems)
             updateState()
         } catch {
             if state == .editing {
@@ -351,6 +344,24 @@ final class VoiceInput: NSObject {
                 hud.showResumeError()
             } else { fail(error.localizedDescription) }
         }
+    }
+
+    private func scheduleMeter(for items: Set<RecordingBarItem>) {
+        timer?.invalidate()
+        timer = nil
+        let waveform = items.contains(.wave)
+        guard waveform || items.contains(.elapsed) else { return }
+        let interval = waveform ? 0.07 : 1.0
+        let meter = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let capture = self.capture else { return }
+                let duration = self.recordedDuration + Date().timeIntervalSince(self.startedAt)
+                self.hud.update(level: waveform ? capture.level : 0, duration: duration)
+            }
+        }
+        meter.tolerance = interval * 0.1
+        timer = meter
+        meter.fire()
     }
 
     private func showRecognition(_ speech: String) {
@@ -463,9 +474,8 @@ final class VoiceInput: NSObject {
         pendingAI = hud.selectedAI
         state = .finishing
         endSegment()
-        if pendingAI != nil {
-            correctionPhase = .apple
-            hud.showProcessing(.apple, twoSteps: true)
+        if let pendingAI {
+            hud.showProcessing(pendingAI)
         } else {
             hud.hide()
         }
@@ -484,11 +494,7 @@ final class VoiceInput: NSObject {
             deliverTranscript(original, note: note)
             return
         }
-        pendingAI = nil
-        let phase = CorrectionPhase.ai(choice)
-        let hadRecognition = correctionPhase == .apple
-        correctionPhase = phase
-        hud.showProcessing(phase, twoSteps: hadRecognition, transcript: original)
+        hud.showProcessing(choice, transcript: original)
         correctionTask = Task { [weak self] in
             do {
                 let corrected = try await AICorrection.shared.correct(original, using: choice)
@@ -506,10 +512,7 @@ final class VoiceInput: NSObject {
     // 辞書の語句は送信せず、最後にこの Mac で置換する。
     private func deliverTranscript(_ text: String, note: String?) {
         guard state == .finishing else { return }
-        defer {
-            correctionPhase = nil
-            hud.hide()
-        }
+        defer { hud.hide() }
         correctionTask = nil
         pendingAI = nil
         let corrected = store.corrected(text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -589,7 +592,7 @@ final class VoiceInput: NSObject {
         case .editing: title = L("録音を再開", "Resume recording"); active = true
         case .authorizing: title = L("準備中", "Preparing…"); active = false
         case .finishing:
-            title = correctionPhase?.title ?? L("文字起こし中", "Transcribing…")
+            title = pendingAI?.correctionTitle ?? L("文字起こし中", "Transcribing…")
             active = false
         }
         recordMenu?.title = title + "  " + store.settings.recordingShortcut.title

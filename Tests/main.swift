@@ -159,6 +159,44 @@ checkHistoryAndPreferences()
 checkOutput()
 checkRecognitionModels()
 
+let rules = ReplacementRules([
+    VoiceReplacement(original: "本", replacement: "冊子"),
+    VoiceReplacement(original: "本棚", replacement: "本"),
+    VoiceReplacement(original: "本", replacement: "重複"),
+    VoiceReplacement(original: "a+b", replacement: "$1")
+])
+precondition(rules.apply(to: "📚 本棚の本 a+b") == "📚 本の冊子 $1")
+precondition(ReplacementRules([]).apply(to: "そのまま") == "そのまま")
+
+func checkPartialResults() {
+    var words = VoiceTranscript()
+    words.update("明日、図書館から借りた本を返す", start: 0.2, end: 5)
+    words.update("図書館から借りた本を返す予定です。", start: 0.95, end: 6)
+    precondition(words.text == "明日、図書館から借りた本を返す予定です。")
+    precondition(!words.update("図書館から借りた本を返す予定です。", start: 0.95, end: 6))
+    words.update("明日、図書館から借りた本を返します。", start: 0.2, end: 6)
+    precondition(words.text == "明日、図書館から借りた本を返します。")
+    words.update("一個のリンゴ", start: 7, end: 8)
+    words.update("二個のリンゴ", start: 7, end: 8.1)
+    precondition(words.text == "明日、図書館から借りた本を返します。\n二個のリンゴ")
+    words = VoiceTranscript()
+    words.update("朝です。これから図書館に行きます", start: 0, end: 0)
+    words.update("これから図書館に行きます", start: 0, end: 0)
+    precondition(words.text == "朝です。これから図書館に行きます")
+    words.commit()
+    words.update("出発です。", start: 0, end: 0)
+    words.update("次", start: 0, end: 0)
+    precondition(words.text.hasSuffix("出発です。\n次"))
+    words = VoiceTranscript()
+    words.update("夏は海へ行きます", start: 0, end: 2)
+    words.update("海へ行きますよ", start: 0, end: 2.2)
+    precondition(words.text == "夏は海へ行きますよ")
+    words.update("夏は海へ行きますよ。", start: 0, end: 2.4)
+    precondition(words.text == "夏は海へ行きますよ。")
+    print("Rolling transcripts, untimed restarts, duplicate callbacks and revisions OK")
+}
+checkPartialResults()
+
 var words = VoiceTranscript()
 words.update("最初の文章です。", start: 0, end: 0)
 words.update("次の", start: 0, end: 0)

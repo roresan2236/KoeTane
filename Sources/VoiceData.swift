@@ -187,11 +187,42 @@ struct VoiceReplacement: Codable, Equatable {
     let replacement: String
 }
 
+/// 長い語を優先し、変換後の語には置換規則を再適用しない。
+struct ReplacementRules {
+    private let regex: NSRegularExpression?
+    private let lookup: [String: String]
+
+    init(_ entries: [VoiceReplacement]) {
+        let pairs = entries.filter { !$0.original.isEmpty }.map { ($0.original, $0.replacement) }
+        lookup = Dictionary(pairs, uniquingKeysWith: { first, _ in first })
+        let pattern = lookup.keys.sorted { $0.count > $1.count }
+            .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        regex = pattern.isEmpty ? nil : try? NSRegularExpression(pattern: pattern)
+    }
+
+    func apply(to text: String) -> String {
+        guard let regex else { return text }
+        let source = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: source.length))
+        guard !matches.isEmpty else { return text }
+        let result = NSMutableString(string: text)
+        for match in matches.reversed() {
+            if let replacement = lookup[source.substring(with: match.range)] {
+                result.replaceCharacters(in: match.range, with: replacement)
+            }
+        }
+        return result as String
+    }
+}
+
 final class VoiceStore {
     static let changed = Notification.Name("KoeTaneVoiceStoreChanged")
     private(set) var records: [VoiceRecord] = []
     private(set) var settings: VoiceSettings
-    private(set) var replacements: [VoiceReplacement] = []
+    private var rules: ReplacementRules?
+    private(set) var replacements: [VoiceReplacement] = [] {
+        didSet { if oldValue != replacements { rules = nil } }
+    }
     private(set) var storageError: String?
     private var historyReadError: Error?
 
@@ -235,21 +266,8 @@ final class VoiceStore {
         guard settings.replacementsEnabled else { return text }
         // AI やエディタから変更された辞書も録音ごとに読み直す。
         do { try reloadDictionary() } catch { storageError = error.localizedDescription }
-        let rules = replacements.filter { !$0.original.isEmpty }.sorted { $0.original.count > $1.original.count }
-        guard !rules.isEmpty else { return text }
-        // 元の文章だけを置換する。置換後の単語をさらに置換しない。
-        let pattern = rules.map { NSRegularExpression.escapedPattern(for: $0.original) }.joined(separator: "|")
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
-        let result = NSMutableString(string: text)
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: result.length))
-        let source = text as NSString
-        for match in matches.reversed() {
-            let original = source.substring(with: match.range)
-            if let rule = rules.first(where: { $0.original == original }) {
-                result.replaceCharacters(in: match.range, with: rule.replacement)
-            }
-        }
-        return result as String
+        if rules == nil { rules = ReplacementRules(replacements) }
+        return rules?.apply(to: text) ?? text
     }
 
     func saveSettings(_ value: VoiceSettings) throws {
