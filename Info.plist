@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleIdentifier</key>
   <string>io.github.roresan2236.KoeTane</string>
-  <key>CFBundleVersion</key><string>12</string>
+  <key>CFBundleVersion</key><string>13</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleDevelopmentRegion</key><string>ja</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>

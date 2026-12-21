@@ -5,6 +5,8 @@ import HaasCoreML
 /// モデルの準備と録音開始はメインスレッドから行い、ロードと推論だけを外に出す。
 final class HaasEngine {
     static let shared = HaasEngine()
+    // 1フレームは80ms。準備時と認識時で同じ処理幅・先読み幅を使う。
+    fileprivate static let streamWindow = (chunk: 1, right: 6)
     static let statusChanged = Notification.Name("KoeTaneHaasStatusChanged")
     enum Status { case idle, loading, ready, unavailable }
     private(set) var status: Status = .idle {
@@ -39,7 +41,7 @@ final class HaasEngine {
         if let loader { return loader }
         let task = Task.detached(priority: .userInitiated) {
             let model = try await HaasTranscriber.load(directory: Self.directory, computeUnits: .cpuAndGPU)
-            try await model.prepare(streaming: true)
+            try await model.prepare(streaming: true, chunk: Self.streamWindow.chunk, right: Self.streamWindow.right)
             return model
         }
         loader = task
@@ -137,11 +139,14 @@ final class HaasRecording {
                                   phrase: UUID, notify: @escaping (Update) -> Void) async throws {
         let words = Array(Set(vocabulary.prefix(100))).sorted()
         let boost = model.supportsVocabulary && !words.isEmpty ? try? Vocabulary(words) : nil
+        let window = HaasEngine.streamWindow
+        func open(_ vocabulary: Vocabulary?) throws -> LiveSession {
+            try LiveSession(transcriber: model, method: .stream, chunk: window.chunk, right: window.right,
+                            vocabulary: vocabulary)
+        }
         func makeSession() throws -> LiveSession {
-            if let boost, let live = try? LiveSession(transcriber: model, method: .stream, vocabulary: boost) {
-                return live
-            }
-            return try LiveSession(transcriber: model, method: .stream)
+            if let boost, let live = try? open(boost) { return live }
+            return try open(nil)
         }
         var live = try makeSession()
         var converter: HaasAudioConverter?

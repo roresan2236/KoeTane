@@ -396,7 +396,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
         let oldOrigin = scroll.contentView.bounds.origin
         if mode == .full {
             previewOffset = nil
-            preview.string = value
+            preview.updateFullPreview(value)
         } else {
             let fragment = TranscriptPreview(value, insertion: insertion)
             previewOffset = fragment.offset

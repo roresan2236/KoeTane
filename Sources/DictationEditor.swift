@@ -42,6 +42,23 @@ final class DictationTextView: CodeEditorTextView, NSTextStorageDelegate {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var needsPanelToBecomeKey: Bool { isEditable }
 
+    /// 全文プレビューの末尾だけが伸びたときは、既存の文字の装飾とレイアウトを保つ。
+    func updateFullPreview(_ value: String) {
+        guard !isEditable else { return }
+        // 濁点の結合などで見た目が同じでも、UTF-16 の位置が違う文字列は差し替える。
+        let next = value as NSString
+        guard let storage = textStorage, storage.length > 0, next.length >= storage.length,
+              next.compare(string, options: .literal,
+                           range: NSRange(location: 0, length: storage.length)) == .orderedSame else {
+            string = value
+            return
+        }
+        let start = storage.length
+        if next.length > start {
+            storage.replaceCharacters(in: NSRange(location: start, length: 0), with: next.substring(from: start))
+        }
+    }
+
     func transcriptHeights(lineLimit: Int?, maxHeight: CGFloat) -> (document: CGFloat, visible: CGFloat) {
         guard let layout = layoutManager, let container = textContainer else { return (0, 0) }
         layout.ensureLayout(for: container)

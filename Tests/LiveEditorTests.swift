@@ -4,6 +4,7 @@ import AppKit
 enum LiveEditorTests {
     @MainActor static func main() {
         _ = NSApplication.shared
+        checkFullPreview()
         let editor = DictationTextView(usingTextLayoutManager: false)
         let panel = DictationPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 60),
                                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -51,6 +52,34 @@ enum LiveEditorTests {
         precondition(editor.string == "新しい入力")
         checkEditingKeys(editor)
         print("Live speech, revisions, arrows, typing, IME, empty selection and long drafts OK")
+    }
+
+    @MainActor private static func checkFullPreview() {
+        let preview = DictationTextView(usingTextLayoutManager: false)
+        preview.configureTranscript()
+        preview.isEditable = false
+        let storage = preview.textStorage!
+        let prefix = String(repeating: "文章の続き🌱\n", count: 1000)
+        preview.updateFullPreview("話してください…")
+        preview.updateFullPreview(prefix)
+        let marker = NSAttributedString.Key("testMarker")
+        storage.addAttribute(marker, value: "preserved", range: NSRange(location: 0, length: 1))
+        preview.updateFullPreview(prefix + "きょう")
+        precondition(storage.attribute(marker, at: 0, effectiveRange: nil) as? String == "preserved")
+        precondition(preview.string == prefix + "きょう")
+        precondition(storage.attribute(.foregroundColor, at: storage.length - 1, effectiveRange: nil) as? NSColor == .white)
+        preview.updateFullPreview(prefix + "今日")
+        precondition(preview.string == prefix + "今日")
+        preview.updateFullPreview("が")
+        preview.updateFullPreview("か\u{3099}くせい")
+        precondition(preview.string.utf8.elementsEqual("か\u{3099}くせい".utf8))
+        preview.updateFullPreview("")
+        precondition(preview.string.isEmpty)
+        preview.updateFullPreview("Start\n")
+        preview.updateFullPreview("Start\n👩‍💻")
+        preview.isEditable = true
+        preview.updateFullPreview("replacement")
+        precondition(preview.string == "Start\n👩‍💻")
     }
 
     @MainActor private static func checkEditingKeys(_ editor: DictationTextView) {
