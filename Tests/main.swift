@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 
 func checkModifierGestures() throws {
     let legacy = Data(#"{"keyCode":65535,"modifiers":1048576}"#.utf8)
@@ -34,6 +33,67 @@ func checkModifierGestures() throws {
     precondition(tap(.command, at: 2.2) == command)
 }
 
+func checkCancellationShortcut() throws {
+    var settings = VoiceSettings()
+    precondition(settings.cancelShortcut.title == "⌘Esc" && settings.shortcutError == nil)
+    settings.cancelShortcut = settings.historyShortcut
+    precondition(settings.shortcutError != nil)
+    settings.cancelShortcut = settings.recordingShortcut
+    precondition(settings.shortcutError != nil)
+    settings.cancelShortcut = VoiceShortcut(keyCode: 53, modifiers: 0)
+    precondition(settings.shortcutError != nil)
+    settings.cancelShortcut = VoiceShortcut(keyCode: .max, modifiers: NSEvent.ModifierFlags.control.rawValue, doubleTap: true)
+    precondition(settings.shortcutError == nil)
+    let data = try JSONEncoder().encode(settings)
+    let saved = try JSONDecoder().decode(VoiceSettings.self, from: data)
+    precondition(saved.cancelShortcut == settings.cancelShortcut)
+    var legacy = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    legacy.removeValue(forKey: "savedCancelShortcut")
+    func decodeLegacy() throws -> VoiceSettings {
+        try JSONDecoder().decode(VoiceSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
+    }
+    let migrated = try decodeLegacy()
+    precondition(migrated.cancelShortcut == .cancel)
+    legacy["recordingShortcut"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(VoiceShortcut.cancel))
+    let occupied = try decodeLegacy()
+    precondition(occupied.recordingShortcut == .cancel && occupied.cancelShortcut != .cancel && occupied.shortcutError == nil)
+    print("Recording cancellation shortcut OK")
+}
+
+func checkBarLayout() {
+    let all = RecordingBarItem.allCases
+    for mask in 0..<(1 << all.count) {
+        let items = Set(all.indices.filter { mask & (1 << $0) != 0 }.map { all[$0] })
+        var settings = VoiceSettings()
+        settings.barItems = items
+        precondition(settings.barItems == items)
+        for mode in VoicePreviewMode.allCases {
+            for width: CGFloat in [320, 1024] {
+                for connected in [false, true] {
+                    let layout = RecordingBarLayout(items: items, mode: mode, availableWidth: width, hasAI: connected)
+                    precondition(layout.inlineText == (items.isEmpty && mode == .single))
+                    precondition(Set(layout.frames.keys) == items && layout.width <= width)
+                    precondition((layout.aiFrame != nil) == (connected && !items.isEmpty))
+                    let frames = (Array(layout.frames.values) + [layout.aiFrame].compactMap { $0 }).sorted { $0.minX < $1.minX }
+                    for (a, b) in zip(frames, frames.dropFirst()) { precondition(a.maxX < b.minX) }
+                    if let picker = layout.aiFrame {
+                        precondition(picker.minX >= 0 && picker.maxX <= layout.width)
+                        precondition(picker.midY == 22 && picker.height == 28)
+                    }
+                    if let cancel = layout.frames[.cancel] {
+                        precondition(frames.first == cancel && cancel.height == 28)
+                    }
+                    for (item, rect) in layout.frames {
+                        precondition(rect.minX >= 0 && rect.maxX <= layout.width && rect.midY == 22)
+                        if item != .elapsed && item != .wave { precondition(rect.height == 28) }
+                    }
+                }
+            }
+        }
+    }
+    print("Recording bar layout OK")
+}
+
 func checkOutput() {
     let text = String(repeating: "声を、作品のタネに。🌱🎧", count: 12)
     let chunks = KeySender.chunks(text)
@@ -56,21 +116,15 @@ func checkOutput() {
     print("Clipboard, direct insertion and paste options OK")
 }
 
-func checkCorrection() {
-    for apple in VoiceModel.allCases where !apple.usesWhisper {
-        var settings = VoiceSettings()
-        settings.model = apple.rawValue
-        settings.setCorrection(true, for: apple)
-        let whisper = VoiceModel(rawValue: settings.model)!
-        let expected: VoiceModel = apple == .appleJapanese ? .whisperJapanese :
-            (apple == .appleEnglish ? .whisperEnglish : .whisperAuto)
-        precondition(whisper == expected)
-        settings.setCorrection(true, for: whisper)
-        precondition(settings.model == whisper.rawValue)
-        settings.setCorrection(false, for: whisper)
-        precondition(settings.model == apple.rawValue)
+func checkRecognitionModels() {
+    var settings = VoiceSettings()
+    precondition(settings.liveModel == .appleJapanese)
+    for model in VoiceModel.allCases {
+        settings.model = model.rawValue
+        precondition(settings.liveModel == model)
+        precondition(VoiceModel.historyTitle(model.rawValue) == model.title)
     }
-    print("Whisper correction and language selection OK")
+    print("On-device recognition models OK")
 }
 
 func checkHistoryAndPreferences() {
@@ -96,11 +150,14 @@ func checkHistoryAndPreferences() {
     print("History, themes and private dictionary prompt OK")
 }
 
+checkDictationDraft()
 try checkModifierGestures()
+try checkCancellationShortcut()
+checkBarLayout()
 try checkRecordingSpeaker()
 checkHistoryAndPreferences()
 checkOutput()
-checkCorrection()
+checkRecognitionModels()
 
 var words = VoiceTranscript()
 words.update("最初の文章です。", start: 0, end: 0)
@@ -109,30 +166,12 @@ words.update("次の文章です。", start: 0, end: 0)
 words.commit()
 words.update("最後です。", start: 0, end: 0)
 precondition(words.text == "最初の文章です。\n次の文章です。\n最後です。")
-for rate in [44100, 48000, 16000] {
-    let part = VoiceAudioPart(samples: Data(count: rate * 4), sampleRate: Double(rate))
-    guard let output = part.resampled() else { fatalError("Conversion failed") }
-    precondition(abs(output.count / 4 - 16000) < 64)
-}
+// 入力機器と認識区間の切り替えが近接しても、空区間や二重確定で語句を落とさない。
+words.commit()
+words.commit()
+words.update("次のマイクです", start: 0, end: 1)
+words.update("次のマイクです。", start: 0, end: 1.1)
+precondition(words.text == "最初の文章です。\n次の文章です。\n最後です。\n次のマイクです。")
 let settings = try JSONDecoder().decode(VoiceSettings.self, from: JSONEncoder().encode(VoiceSettings()))
 precondition(!settings.autoPaste && settings.copyToClipboard != false && settings.model == "apple-ja")
 print("Transcript and settings OK")
-
-guard CommandLine.arguments.contains("--whisper") else { exit(0) }
-guard WhisperTranscriber.isInstalled else { fatalError("Whisper のセットアップが必要です") }
-let blank = VoiceAudioPart(samples: Data(count: 16000 * 4 * 3), sampleRate: 16000)
-let file = try AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments.last!))
-let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: UInt32(file.length))!
-try file.read(into: buffer)
-let data = Data(bytes: buffer.floatChannelData![0], count: Int(buffer.frameLength) * 4)
-let speech = VoiceAudioPart(samples: data, sampleRate: file.processingFormat.sampleRate)
-WhisperTranscriber.transcribe([blank], model: .whisperJapanese) { result in
-    precondition(result == "")
-    WhisperTranscriber.transcribe([speech], model: .whisperJapanese) { text in
-        print(text ?? "No result")
-        guard let text, text.contains("東京"), text.contains("北海道") else { exit(1) }
-        print("Whisper OK")
-        exit(0)
-    }
-}
-RunLoop.main.run()

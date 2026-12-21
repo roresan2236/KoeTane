@@ -1,6 +1,7 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, ThemeObserver {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency ThemeObserver {
     let voice = VoiceInput()
     private lazy var window: NSWindow = {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 1052),
@@ -88,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ThemeObserver {
 }
 
 let app = NSApplication.shared
-let delegate = AppDelegate()
+let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.setActivationPolicy(.regular)
 app.run()

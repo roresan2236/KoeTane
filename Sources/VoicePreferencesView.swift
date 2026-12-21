@@ -11,6 +11,7 @@ final class ShortcutCaptureButton: NSButton {
     private var capturing = false
     private var gesture = VoiceShortcut.Gesture()
     private var pending: Timer?
+    private var keyMonitor: Any?
     override var acceptsFirstResponder: Bool { true }
 
     init() {
@@ -23,14 +24,28 @@ final class ShortcutCaptureButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func beginCapture() {
+        guard !capturing, let window, window.makeFirstResponder(self) else { return }
         capturing = true
         pending?.invalidate()
         gesture = VoiceShortcut.Gesture()
         title = L("キーを入力（2回押し可）", "Press keys or double-tap")
-        window?.makeFirstResponder(self)
         onCapture?(true)
+        // ⌘を含む組み合わせも、メニューのキー処理より先に受け取る。
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.capturing, self.window?.isKeyWindow == true else { return event }
+            self.keyDown(with: event)
+            return nil
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(endCapture),
+                                               name: NSWindow.didResignKeyNotification, object: window)
+    }
+    @objc private func endCapture() {
+        if capturing { finish(nil) }
     }
     private func finish(_ value: VoiceShortcut?) {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         pending?.invalidate()
         pending = nil
         capturing = false
@@ -39,15 +54,19 @@ final class ShortcutCaptureButton: NSButton {
         title = shortcut.title
     }
     override func resignFirstResponder() -> Bool {
-        if capturing { finish(nil) }
+        endCapture()
         return super.resignFirstResponder()
+    }
+    override func viewDidHide() {
+        endCapture()
+        super.viewDidHide()
     }
     override func keyDown(with event: NSEvent) {
         guard capturing else { super.keyDown(with: event); return }
         pending?.invalidate()
         gesture.interrupt()
-        if event.keyCode == 53 { finish(nil); return }
         let flags = event.modifierFlags.intersection(VoiceShortcut.modifierMask)
+        if event.keyCode == 53 && flags.isEmpty { finish(nil); return }
         let functionKeys: Set<UInt16> = [122,120,99,118,96,97,98,100,101,109,103,111,105,107,113,106,64,79,80,90]
         guard !flags.isEmpty || functionKeys.contains(event.keyCode) else {
             title = L("修飾キーまたはFキーを指定", "Use modifiers or a function key")
@@ -75,29 +94,30 @@ final class ShortcutCaptureButton: NSButton {
 final class VoicePreferencesView: NSView, ThemeObserver {
     private let store: VoiceStore
     private let recording = ShortcutCaptureButton()
+    private let cancel = ShortcutCaptureButton()
     private let history = ShortcutCaptureButton()
     private let microphone = NSPopUpButton()
     private let model = NSPopUpButton()
-    private let setup = NSButton()
-    private let setupStatus = Style.label("", size: 12, color: .secondaryLabelColor)
-    private let setupProgress = NSProgressIndicator()
-    private let correction = NSSwitch()
+    private let aiModel = NSPopUpButton()
+    private let aiHint = Style.label("", size: 12, color: .secondaryLabelColor)
+    private var pairedSections: [PreferencesPair] = []
     private var permissionGuide: InputPermissionGuide?
     private let previewMode = NSPopUpButton()
     private let barPopover = NSPopover()
     private let startSound = NSPopUpButton()
     private let stopSound = NSPopUpButton()
-    private let muteSpeakers = NSButton(checkboxWithTitle: L("録音中にスピーカー音をオフにする", "Mute speaker audio while recording"), target: nil, action: nil)
+    private let muteSpeakers = NSSwitch()
     private let permissions = NSButton()
-    private let clipboard = NSButton(checkboxWithTitle: L("クリップボードにコピーする", "Copy to clipboard"), target: nil, action: nil)
-    private let autoPaste = NSButton(checkboxWithTitle: L("自動で貼り付ける（他のアプリを操作する許可が必要）", "Paste automatically (requires app control)"), target: nil, action: nil)
-    private let saveHistory = NSButton(checkboxWithTitle: L("文字起こしをこのMacに保存する", "Save transcripts on this Mac"), target: nil, action: nil)
-    private let replacements = NSButton(checkboxWithTitle: L("単語置換辞書を適用する", "Apply word replacements"), target: nil, action: nil)
+    private let clipboard = NSSwitch()
+    private let autoPaste = NSSwitch()
+    private let saveHistory = NSSwitch()
+    private let replacements = NSSwitch()
     private let message = NSTextField(wrappingLabelWithString: "")
     private var microphones: [VoiceMicrophone] = []
     private var models: [VoiceModel] = []
     private let sounds = ["", "Tink", "Pop", "Ping", "Glass", "Bottle", "Purr", "Submarine", "Hero", "Funk", "Morse"]
     var canRequestInputPermission: (() -> Bool)?
+    var onLanguageChange: (() -> Void)?
     var onChange: ((VoiceSettings) throws -> Void)?
     var onCapture: ((Bool) -> Void)?
     var onSound: ((String) -> Void)?
@@ -105,88 +125,138 @@ final class VoicePreferencesView: NSView, ThemeObserver {
     init(store: VoiceStore) {
         self.store = store
         super.init(frame: .zero)
-        let title = Style.label(L("音声入力", "Dictation"), size: 24, weight: .bold)
-        message.textColor = .secondaryLabelColor
-        let language = NSPopUpButton()
-        language.addItems(withTitles: ["日本語", "English"])
-        language.selectItem(at: L("ja","en") == "ja" ? 0 : 1)
-        language.target = self
-        language.action = #selector(setLanguage(_:))
-        recording.onChange = { [weak self] value in
-            guard let self else { return false }
-            var settings = self.store.settings
-            settings.recordingShortcut = value
-            return self.apply(settings)
+        configureControls()
+        let recordingPair = PreferencesPair(recordingSection(), shortcutSection())
+        let outputPair = PreferencesPair(outputSection(), soundSection())
+        pairedSections = [recordingPair, outputPair]
+        installSections([recordingPair, correctionSection(), outputPair, appearanceSection()])
+        refresh()
+        Style.observe(self)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        for pair in pairedSections { pair.setCompact(bounds.width < 840) }
+        super.layout()
+    }
+
+    private func configureControls() {
+        for (button, key) in [(recording, \VoiceSettings.recordingShortcut),
+                              (cancel, \VoiceSettings.cancelShortcut),
+                              (history, \VoiceSettings.historyShortcut)] {
+            button.onChange = { [weak self] value in
+                guard let self else { return false }
+                var settings = self.store.settings
+                settings[keyPath: key] = value
+                return self.apply(settings)
+            }
+            button.onCapture = { [weak self] value in self?.onCapture?(value) }
         }
-        history.onChange = { [weak self] value in
-            guard let self else { return false }
-            var settings = self.store.settings
-            settings.historyShortcut = value
-            return self.apply(settings)
-        }
-        recording.onCapture = { [weak self] value in self?.onCapture?(value) }
-        history.onCapture = { [weak self] value in self?.onCapture?(value) }
         previewMode.addItems(withTitles: VoicePreviewMode.allCases.map(\.title))
         for item in [microphone, model, previewMode, startSound, stopSound, muteSpeakers, autoPaste, clipboard, saveHistory, replacements] {
             item.target = self
             item.action = #selector(changed)
         }
-        let refreshMic = NSButton(title: L("再検出", "Refresh"), target: self, action: #selector(refresh))
-        let micRow = NSStackView(views: [microphone, refreshMic])
-        micRow.orientation = .horizontal
-        let startPreview = NSButton(title: L("試聴", "Play"), target: self, action: #selector(playStart))
-        let stopPreview = NSButton(title: L("試聴", "Play"), target: self, action: #selector(playStop))
-        let startRow = NSStackView(views: [startSound, startPreview])
-        let stopRow = NSStackView(views: [stopSound, stopPreview])
         permissions.target = self
         permissions.action = #selector(openPermissions)
         permissions.bezelStyle = .rounded
-        permissions.title = L("許可の設定方法…", "Permission Guide…")
-        let clear = NSButton(title: L("履歴をすべて消去…", "Clear history…"), target: self, action: #selector(clearHistory))
-        let keys = Style.card(L("ショートカット", "Shortcuts"), symbol: "keyboard", rows: [
-            Style.recordingRow(recording),
-            Style.row(L("履歴を開く", "Open history"), history)
-        ])
-        setup.target = self
-        setup.action = #selector(installWhisper)
-        setup.bezelStyle = .rounded
-        setup.toolTip = L("モデル約1.6 GBと実行環境をこのMacに保存します。", "Downloads the 1.6 GB model and runtime to this Mac.")
-        setupProgress.style = .spinning
-        setupProgress.controlSize = .small
-        correction.target = self
-        correction.action = #selector(toggleCorrection)
-        correction.setAccessibilityLabel(L("Whisper 補正", "Whisper correction"))
-        correction.toolTip = L("録音停止後に、録音全体をこのMacで再認識します。", "Transcribe the entire recording on this Mac after stopping.")
-        let customize = NSButton(title: L("表示項目…", "Customize…"), target: self, action: #selector(customizeBar(_:)))
+        permissions.title = L("許可の設定方法…", "Permissions…")
         previewMode.setAccessibilityLabel(L("録音中の文字表示", "Live transcript"))
-        let audio = Style.card(L("入力と表示", "Input & display"), symbol: "waveform", rows: [
-            Style.row(L("マイク", "Microphone"), micRow),
-            Style.row(L("認識モデル・言語", "Model & language"), model),
-            Style.row(L("Whisper 補正", "Whisper"), setupProgress, setupStatus, setup, correction),
-            Style.row(L("録音バー", "Recording bar"), Style.label(L("文字表示", "Transcript"), size: 12, color: .secondaryLabelColor), previewMode, customize),
-            Style.row(L("表示言語", "Interface language"), language)
+        aiModel.target = self
+        aiModel.action = #selector(selectAIModel)
+        aiModel.setAccessibilityLabel(L("AI補正モデル", "AI correction model"))
+        aiModel.widthAnchor.constraint(lessThanOrEqualToConstant: 188).isActive = true
+        microphone.widthAnchor.constraint(lessThanOrEqualToConstant: 225).isActive = true
+        for control in [microphone, aiModel] {
+            control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            control.cell?.lineBreakMode = .byTruncatingTail
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshAIConnections),
+                                               name: AICorrection.changed, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshAISelection),
+                                               name: AICorrection.selectionChanged, object: nil)
+    }
+
+    private func recordingSection() -> NSView {
+        let refreshMic = NSButton(title: L("再検出", "Refresh"), target: self, action: #selector(refresh))
+        let customize = NSButton(title: L("表示項目…", "Customize…"), target: self, action: #selector(customizeBar(_:)))
+        return PreferencesLayout.section(L("録音中", "Recording"), symbol: "waveform", rows: [
+            PreferencesLayout.row(L("マイク", "Microphone"), microphone, refreshMic),
+            PreferencesLayout.row(L("リアルタイム認識", "Live recognition"), model),
+            PreferencesLayout.row(L("録音バー", "Recording bar"), previewMode, customize)
         ])
-        muteSpeakers.toolTip = L("Macの出力を一時的に消音します。録音バーで今回の録音だけ切り替えられます。",
-                                 "Temporarily mute Mac output. The recording bar can override this for the current recording.")
-        let sounds = Style.card(L("サウンド", "Sounds"), symbol: "speaker.wave.2", rows: [
-            muteSpeakers,
-            Style.row(L("開始音", "Start sound"), startRow),
-            Style.row(L("終了音", "Stop sound"), stopRow)
+    }
+
+    private func shortcutSection() -> NSView {
+        recording.toolTip = L("⌘、⌥、⌃ などをすばやく2回押すと登録できます。", "Double-tap a modifier such as ⌘, ⌥ or ⌃ to register it.")
+        cancel.toolTip = L("録音を破棄します。", "Discard the recording.")
+        return PreferencesLayout.section(L("ショートカット", "Shortcuts"), symbol: "keyboard", rows: [
+            PreferencesLayout.row(L("録音開始・停止", "Start / stop"), recording,
+                                  detail: L("修飾キーの2回押しも登録できます", "Double-tap a modifier to assign it")),
+            PreferencesLayout.row(L("録音をキャンセル", "Cancel recording"), cancel),
+            PreferencesLayout.row(L("履歴を開く", "Open history"), history)
         ])
-        let privacy = Style.card(L("貼り付けと保存", "Paste & storage"), symbol: "lock.shield", rows: [
-            clipboard, Style.label(L("コピーした文章は ⌘V で貼り付けられます。追加の許可は不要です。", "Paste copied text with ⌘V. No additional access required."), size: 12, color: .secondaryLabelColor),
-            NSStackView(views: [autoPaste, NSView(), permissions]),
-            replacements, saveHistory, NSStackView(views: [clear, NSView()])
+    }
+
+    private func correctionSection() -> NSView {
+        let connect = NSButton(title: L("接続設定…", "Connections…"), target: self, action: #selector(openAIConnections))
+        let ai = PreferencesLayout.row(L("AI文章補正", "AI text correction"), aiModel, connect, hint: aiHint)
+        let dictionary = PreferencesLayout.row(L("単語置換辞書を適用する", "Apply word replacements"), replacements,
+                                               detail: L("このMacで登録した単語に置き換えます", "Replace words using the dictionary on this Mac"))
+        return PreferencesLayout.section(L("停止後の補正", "After recording"), symbol: "sparkles", rows: [ai, dictionary])
+    }
+
+    private func outputSection() -> NSView {
+        let clear = NSButton(title: L("履歴を消去…", "Clear history…"), target: self, action: #selector(clearHistory))
+        return PreferencesLayout.section(L("貼り付けと保存", "Paste & storage"), symbol: "doc.on.clipboard", rows: [
+            PreferencesLayout.row(L("クリップボードにコピー", "Copy to clipboard"), clipboard,
+                                  detail: L("⌘V で貼り付けられます", "Paste with ⌘V")),
+            PreferencesLayout.row(L("自動で貼り付ける", "Paste automatically"), permissions, autoPaste,
+                                  detail: L("他のアプリの操作許可が必要", "Requires app control access")),
+            PreferencesLayout.row(L("履歴をこのMacに保存", "Save history locally"), clear, saveHistory)
         ])
-        let heading = NSStackView(views: [title, NSView(), message])
-        let themes = Style.card(L("アピアランス", "Appearance"), symbol: "paintpalette", rows: [ThemePicker()])
-        let cards = [heading, keys, audio, privacy, themes, sounds]
-        let stack = NSStackView(views: cards)
+    }
+
+    private func soundSection() -> NSView {
+        let start = NSButton(title: L("試聴", "Play"), target: self, action: #selector(playStart))
+        let stop = NSButton(title: L("試聴", "Play"), target: self, action: #selector(playStop))
+        return PreferencesLayout.section(L("サウンド", "Sounds"), symbol: "speaker.wave.2", rows: [
+            PreferencesLayout.row(L("録音中にスピーカーを消音", "Mute speakers while recording"), muteSpeakers,
+                                  detail: L("録音後は元の音量に戻ります", "Volume returns after recording")),
+            PreferencesLayout.row(L("開始音", "Start sound"), startSound, start),
+            PreferencesLayout.row(L("終了音", "Stop sound"), stopSound, stop)
+        ])
+    }
+
+    private func appearanceSection() -> NSView {
+        let language = NSPopUpButton()
+        language.addItems(withTitles: interfaceLanguageNames)
+        language.selectItem(at: L("ja", "en") == "ja" ? 0 : 1)
+        language.target = self
+        language.action = #selector(setLanguage(_:))
+        let themes = ThemePicker()
+        themes.translatesAutoresizingMaskIntoConstraints = false
+        let palette = NSView()
+        palette.addSubview(themes)
+        NSLayoutConstraint.activate([
+            themes.leadingAnchor.constraint(equalTo: palette.leadingAnchor),
+            themes.topAnchor.constraint(equalTo: palette.topAnchor),
+            themes.bottomAnchor.constraint(equalTo: palette.bottomAnchor, constant: -8)
+        ])
+        return PreferencesLayout.section(L("アピアランス", "Appearance"), symbol: "paintpalette", rows: [
+            palette,
+            PreferencesLayout.row(L("表示言語", "Interface language"), language)
+        ])
+    }
+
+    private func installSections(_ sections: [NSView]) {
+        message.isHidden = true
+        let stack = NSStackView(views: [message] + sections)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for card in cards { card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        for card in stack.arrangedSubviews { card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
@@ -202,31 +272,73 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            microphone.widthAnchor.constraint(lessThanOrEqualToConstant: 295),
             stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 30),
             stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -30),
             stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 15),
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -25)
         ])
-        refresh()
-        Style.observe(self)
     }
-    required init?(coder: NSCoder) { fatalError() }
 
     func applyTheme() {
         permissionGuide?.close()
         permissionGuide = nil
-        refreshWhisper()
+        refreshAISelection()
+    }
+
+    private func showMessage(_ text: String, color: NSColor = .systemOrange) {
+        message.stringValue = text
+        message.textColor = color
+        message.isHidden = text.isEmpty
+        if !text.isEmpty { message.scrollToVisible(message.bounds) }
     }
 
     func warnShortcutConflict() {
-        message.textColor = .systemOrange
-        message.stringValue = L("登録できないキーがあります。設定を変更してください。", "Shortcut unavailable. Choose another key combination.")
+        showMessage(L("登録できないキーがあります。設定を変更してください。", "Shortcut unavailable. Choose another key combination."))
     }
 
     @objc private func setLanguage(_ sender: NSPopUpButton) {
-        UserDefaults.standard.set(sender.indexOfSelectedItem == 1 ? "en" : "ja", forKey: "uiLanguage")
-        message.stringValue = L("再起動後に反映されます", "Restart to apply")
+        let language = sender.indexOfSelectedItem == 1 ? "en" : "ja"
+        guard language != UserDefaults.standard.string(forKey: "uiLanguage") else { return }
+        UserDefaults.standard.set(language, forKey: "uiLanguage")
+        onLanguageChange?()
+    }
+
+    @objc private func openAIConnections() {
+        if let window { AIConnectionSheet.present(on: window) }
+    }
+
+    @objc private func refreshAIConnections() {
+        let choices = AICorrection.shared.choices
+        aiModel.removeAllItems()
+        aiModel.addItem(withTitle: L("AI補正 オフ", "AI correction off"))
+        for (choice, title) in zip(choices, AIChoice.menuTitles(for: choices)) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = choice
+            aiModel.menu?.addItem(item)
+        }
+        aiModel.isHidden = choices.isEmpty
+        refreshAISelection()
+    }
+
+    @objc private func selectAIModel() {
+        AICorrection.shared.select(aiModel.selectedItem?.representedObject as? AIChoice)
+    }
+
+    @objc private func refreshAISelection() {
+        let service = AICorrection.shared
+        if let choice = service.selection, let index = service.choices.firstIndex(of: choice) {
+            aiModel.selectItem(at: index + 1)
+            aiHint.stringValue = L("\(choice.provider.title) に文字だけを送信します", "Only text is sent to \(choice.provider.title)")
+            aiHint.textColor = Style.accent
+            aiModel.toolTip = choice.title
+        } else {
+            aiModel.selectItem(at: 0)
+            aiHint.stringValue = service.choices.isEmpty
+                ? L("未接続 · AI には文字起こしだけを送ります", "Not connected · Only the transcript is sent")
+                : L("オフ · 文字起こしは送信されません", "Off · No transcripts are sent")
+            aiHint.textColor = .secondaryLabelColor
+            aiModel.toolTip = nil
+        }
     }
 
     @objc private func customizeBar(_ sender: NSButton) {
@@ -253,7 +365,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
     @objc private func openPermissions() {
         guard store.settings.autoPaste, let window, window.attachedSheet == nil else { return }
         guard canRequestInputPermission?() != false else {
-            message.stringValue = L("録音終了後に「許可の設定方法」を開いてください。", "Open Permission Guide after recording.")
+            showMessage(L("録音終了後に「許可の設定方法」を開いてください。", "Open Permission Guide after recording."))
             return
         }
         if permissionGuide == nil { permissionGuide = InputPermissionGuide() }
@@ -267,51 +379,16 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         alert.addButton(withTitle: L("キャンセル", "Cancel"))
         alert.addButton(withTitle: L("すべて消去", "Clear all"))
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        do { try store.clearHistory(); message.stringValue = L("履歴を消去しました", "History cleared") }
-        catch { message.stringValue = L("履歴を消去できませんでした", "Could not clear history") }
-    }
-
-    @objc private func installWhisper() {
-        WhisperSetup.shared.start()
-    }
-
-    @objc private func toggleCorrection() {
-        guard WhisperTranscriber.isInstalled else { refresh(); return }
-        var settings = store.settings
-        let current = VoiceModel(rawValue: settings.model) ?? .appleJapanese
-        settings.setCorrection(correction.state == .on, for: current)
-        _ = apply(settings)
-        refresh()
-    }
-
-    private func refreshWhisper() {
-        let download = WhisperSetup.shared
-        let installed = !download.running && WhisperTranscriber.isInstalled
-        setupProgress.isHidden = !download.running
-        if download.running { setupProgress.startAnimation(nil) }
-        else { setupProgress.stopAnimation(nil) }
-        setup.isHidden = installed || download.running
-        correction.isHidden = !installed
-        correction.state = VoiceModel(rawValue: store.settings.model)?.usesWhisper == true ? .on : .off
-        setupStatus.textColor = .secondaryLabelColor
-        if installed {
-            setupStatus.stringValue = L("ダウンロード済み", "Downloaded")
-            setupStatus.textColor = Style.accent
-        } else if download.running {
-            setupStatus.stringValue = download.step
-        } else {
-            setup.title = download.title
-            setupStatus.stringValue = download.failed
-                ? L("ダウンロードに失敗しました", "Download failed")
-                : L("約1.6 GB ＋ 実行環境", "1.6 GB + runtime")
-        }
+        do { try store.clearHistory(); showMessage(L("履歴を消去しました", "History cleared"), color: .secondaryLabelColor) }
+        catch { showMessage(L("履歴を消去できませんでした", "Could not clear history")) }
     }
 
     @objc func refresh() {
+        refreshAIConnections()
         refreshPermission()
-        refreshWhisper()
         let settings = store.settings
         recording.shortcut = settings.recordingShortcut
+        cancel.shortcut = settings.cancelShortcut
         history.shortcut = settings.historyShortcut
         microphones = AudioDevices.inputs()
         microphone.removeAllItems()
@@ -324,10 +401,10 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             microphone.selectItem(at: microphone.numberOfItems - 1)
         } else { microphone.selectItem(at: 0) }
         previewMode.selectItem(withTitle: (settings.previewMode ?? .three).title)
-        models = VoiceModel.available
+        models = VoiceModel.availableLiveModels
         model.removeAllItems()
         model.addItems(withTitles: models.map(\.title))
-        if let index = models.firstIndex(where: { $0.rawValue == settings.model }) { model.selectItem(at: index) }
+        model.selectItem(at: models.firstIndex(of: settings.liveModel) ?? -1)
         for (popup, sound) in [(startSound, settings.startSound), (stopSound, settings.stopSound)] {
             popup.removeAllItems()
             popup.addItems(withTitles: sounds.map { $0.isEmpty ? L("なし", "None") : $0 })
@@ -347,7 +424,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         let micIndex = microphone.indexOfSelectedItem
         if micIndex == 0 { settings.microphoneUID = "" }
         else if microphones.indices.contains(micIndex - 1) { settings.microphoneUID = microphones[micIndex - 1].uid }
-        if models.indices.contains(model.indexOfSelectedItem) { settings.model = models[model.indexOfSelectedItem].rawValue }
+        if models.indices.contains(model.indexOfSelectedItem) { settings.selectLiveModel(models[model.indexOfSelectedItem]) }
         settings.startSound = sounds[max(0, startSound.indexOfSelectedItem)]
         settings.stopSound = sounds[max(0, stopSound.indexOfSelectedItem)]
         settings.muteSpeakersDuringRecording = muteSpeakers.state == .on
@@ -357,18 +434,15 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         settings.replacementsEnabled = replacements.state == .on
         guard apply(settings) else { refresh(); return }
         refreshPermission()
-        refreshWhisper()
         if enablingPaste && !InputPermission.canPost { openPermissions() }
     }
     private func apply(_ settings: VoiceSettings) -> Bool {
         do {
             try onChange?(settings)
-            message.stringValue = L("設定を保存しました", "Settings saved")
-            message.textColor = .secondaryLabelColor
+            showMessage("")
             return true
         } catch {
-            message.stringValue = error.localizedDescription
-            message.textColor = .systemOrange
+            showMessage(error.localizedDescription)
             return false
         }
     }

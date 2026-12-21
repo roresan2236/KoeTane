@@ -43,6 +43,7 @@ struct VoiceShortcut: Codable, Equatable {
     }
 
     var isSingleCommand: Bool { isModifierOnly && flags == .command && doubleTap != true }
+    var isPlainEscape: Bool { keyCode == 53 && flags.intersection(Self.modifierMask).isEmpty }
 
     // 登録と実行で同じ判定を使う。修飾キーを全て離した時点を1回とする。
     struct Gesture {
@@ -75,6 +76,7 @@ struct VoiceShortcut: Codable, Equatable {
     static let modifierMask: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
     static let recording = VoiceShortcut(keyCode: 49, modifiers: NSEvent.ModifierFlags([.control, .shift]).rawValue)
     static let history = VoiceShortcut(keyCode: 9, modifiers: NSEvent.ModifierFlags([.option, .shift]).rawValue)
+    static let cancel = VoiceShortcut(keyCode: 53, modifiers: NSEvent.ModifierFlags.command.rawValue)
 
     var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifiers) }
     var isModifierOnly: Bool { keyCode == UInt16.max }
@@ -83,7 +85,7 @@ struct VoiceShortcut: Codable, Equatable {
         let prefix = symbols.filter { flags.contains($0.0) }.map(\.1).joined()
         if isModifierOnly { return doubleTap == true ? prefix + " × 2" : prefix }
         let keys: [UInt16: String] = [0:"A",1:"S",2:"D",3:"F",4:"H",5:"G",6:"Z",7:"X",8:"C",9:"V",11:"B",12:"Q",13:"W",14:"E",15:"R",16:"Y",17:"T",18:"1",19:"2",20:"3",21:"4",23:"5",22:"6",26:"7",28:"8",25:"9",29:"0",31:"O",32:"U",34:"I",35:"P",37:"L",38:"J",40:"K",45:"N",46:"M",36:"↩",48:"Tab",49:"Space",51:"⌫",53:"Esc",122:"F1",120:"F2",99:"F3",118:"F4",96:"F5",97:"F6",98:"F7",100:"F8",101:"F9",109:"F10",103:"F11",111:"F12",123:"←",124:"→",125:"↓",126:"↑"]
-        return prefix + (keys[keyCode] ?? "キー\(keyCode)")
+        return prefix + (keys[keyCode] ?? L("キー\(keyCode)", "Key \(keyCode)"))
     }
 }
 
@@ -115,9 +117,37 @@ struct VoiceSettings: Codable {
     }
     var recordingShortcut = VoiceShortcut.recording
     var historyShortcut = VoiceShortcut.history
+    private var savedCancelShortcut: VoiceShortcut? = .cancel
+    var cancelShortcut: VoiceShortcut {
+        get {
+            if let savedCancelShortcut { return savedCancelShortcut }
+            // 旧設定で ⌘Esc を使用済みなら、録音・履歴の割り当てを優先する。
+            for flags: NSEvent.ModifierFlags in [.command, .control, .option] {
+                let candidate = VoiceShortcut(keyCode: 53, modifiers: flags.rawValue)
+                if !recordingShortcut.conflicts(with: candidate), !historyShortcut.conflicts(with: candidate) {
+                    return candidate
+                }
+            }
+            return .cancel
+        }
+        set { savedCancelShortcut = newValue }
+    }
+    var shortcutError: String? {
+        let shortcuts = [recordingShortcut, historyShortcut, cancelShortcut]
+        if shortcuts.contains(where: \.isPlainEscape) {
+            return L("Esc は修飾キーと組み合わせてください。", "Combine Esc with a modifier.")
+        }
+        if shortcuts.contains(where: \.isSingleCommand) {
+            return L("⌘ は2回押すか、ほかのキーと組み合わせてください。", "Double-tap ⌘ or combine it with another key.")
+        }
+        if recordingShortcut.conflicts(with: historyShortcut) || recordingShortcut.conflicts(with: cancelShortcut)
+            || historyShortcut.conflicts(with: cancelShortcut) {
+            return L("録音・キャンセル・履歴には別々のキーを設定してください。", "Choose distinct shortcuts for recording, canceling, and history.")
+        }
+        return nil
+    }
     var microphoneUID = ""
-    var model = "apple-ja"
-    var lastWhisperModel: String?
+    var model = VoiceModel.appleJapanese.rawValue
     var lastAppleModel: String?
     var startSound = "Tink"
     var stopSound = "Pop"
@@ -128,28 +158,18 @@ struct VoiceSettings: Codable {
     var historyLimit: Int?
     var replacementsEnabled = true
 
-    // 設定画面と録音バーは同じモデルを切り替える。
-    @discardableResult
-    mutating func setCorrection(_ enabled: Bool, for current: VoiceModel) -> VoiceModel {
-        guard current.usesWhisper != enabled else { model = current.rawValue; return current }
-        let next: VoiceModel
-        if enabled {
-            lastAppleModel = current.rawValue
-            switch current {
-            case .appleJapanese: next = .whisperJapanese
-            case .appleEnglish: next = .whisperEnglish
-            default: next = .whisperAuto
-            }
-        } else {
-            lastWhisperModel = current.rawValue
-            switch current {
-            case .whisperJapanese: next = .appleJapanese
-            case .whisperEnglish: next = .appleEnglish
-            default: next = lastAppleModel.flatMap(VoiceModel.init(rawValue:)) ?? .appleJapanese
-            }
+    var liveModel: VoiceModel {
+        if let selected = VoiceModel(rawValue: model) { return selected }
+        switch model {
+        case "whisper-en": return .appleEnglish
+        case "whisper-auto": return lastAppleModel.flatMap(VoiceModel.init(rawValue:)) ?? .appleJapanese
+        default: return .appleJapanese
         }
-        model = next.rawValue
-        return next
+    }
+
+    mutating func selectLiveModel(_ apple: VoiceModel) {
+        model = apple.rawValue
+        lastAppleModel = nil
     }
 }
 
@@ -177,6 +197,10 @@ final class VoiceStore {
 
     init() {
         settings = (try? VoiceFiles.read(VoiceSettings.self, from: VoiceFiles.settings)) ?? VoiceSettings()
+        // 以後ほかのキーを編集しても、初期表示したキャンセルキーを維持する。
+        settings.selectLiveModel(settings.liveModel)
+        let cancel = settings.cancelShortcut
+        settings.cancelShortcut = cancel
         do {
             records = try Self.readHistory()
         } catch {

@@ -2,11 +2,19 @@ import AppKit
 import AVFoundation
 import Speech
 
+@MainActor
 final class VoiceInput: NSObject {
     let name = "VoiceInput"
     let store = VoiceStore()
-    private enum State { case idle, authorizing, recording, finishing }
-    private var state = State.idle
+    private enum State {
+        case idle, authorizing, recording, editing, finishing
+        var canCancel: Bool { self == .recording || self == .editing }
+    }
+    private var state = State.idle {
+        didSet {
+            if oldValue.canCancel != state.canCancel { updateCancelShortcut() }
+        }
+    }
     private lazy var hud = VoiceHUD()
     private let historySwitcher = AppSwitcher()
     private var historyTarget: NSRunningApplication?
@@ -23,47 +31,48 @@ final class VoiceInput: NSObject {
     private var target: NSRunningApplication?
     private var recordingSettings = VoiceSettings()
     private var recordingModel = VoiceModel.appleJapanese
+    private var correctionTask: Task<Void, Never>?
+    private var pendingAI: AIChoice?
+    private var correctionPhase: CorrectionPhase?
     private var timer: Timer?
     private var sound: NSSound?
     private let speaker = RecordingSpeaker()
-    private var hotKeys: [String: UInt32] = [:]
+    private enum ShortcutAction { case recording, cancel, history }
+    private var hotKeys: [ShortcutAction: UInt32] = [:]
     private var gesture = VoiceShortcut.Gesture()
-    private var capturingShortcut = false {
-        didSet { gesture = VoiceShortcut.Gesture() }
-    }
+    private var capturingShortcut = false
     private var toastID = UUID()
     var onOpenSettings: (() -> Void)?
-    private var canCorrect = false
+    private var draft: DictationDraft?
+    private var muteOnResume = false
     private var failedShortcut = false
 
     func start() {
-        WhisperSetup.shared.onChange = { [weak self] in
-            guard let self else { return }
-            self.workspace?.preferences.refresh()
-            let setup = WhisperSetup.shared
-            self.menuItem.button?.toolTip = "Whisper · " + setup.title
-            if self.state == .recording {
-                self.refreshRecordingControls()
-            } else if !setup.running && self.state == .idle {
-                let text = setup.failed
-                    ? L("Whisper の準備に失敗しました。設定から再試行できます。", "Whisper setup failed. Retry in Settings.")
-                    : L("Whisper の準備ができました。録音バーの「補正」で使えます。", "Whisper is ready. Enable it on the recording bar.")
-                self.showToast(text, text: "")
-            }
-        }
         hud.onSettings = { [weak self] in self?.openSettings() }
         hud.onStop = { [weak self] in self?.toggleRecording() }
         hud.onCancel = { [weak self] in self?.cancelRecording() }
+        hud.onAISelection = { AICorrection.shared.select($0) }
         speaker.onChange = { [weak self] in self?.refreshSpeaker() }
         hud.onSpeaker = { [weak self] enabled in
             guard let self, self.state == .recording else { return }
             self.speaker.setMuted(!enabled)
             self.refreshSpeaker()
         }
-        hud.onCorrection = { [weak self] enabled in self?.changeCorrection(enabled) }
+        hud.onPause = { [weak self] in self?.pauseForEditing() ?? false }
+        hud.onResume = { [weak self] in self?.resumeAtSelection() }
+        hud.onConfirm = { [weak self] in self?.confirmEdits() }
         hud.onMicrophone = { [weak self] uid in self?.changeMicrophone(uid) }
         menuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        menuItem.button?.image = NSImage(systemSymbolName: "mic", accessibilityDescription: L("音声入力", "Dictation"))
+        NotificationCenter.default.addObserver(self, selector: #selector(connectionsChanged),
+                                               name: AICorrection.changed, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged),
+                                               name: AICorrection.selectionChanged, object: nil)
+        rebuildStatusMenu()
+        installShortcuts()
+        updateState()
+    }
+
+    private func rebuildStatusMenu() {
         let menu = NSMenu()
         recordMenu = NSMenuItem(title: L("録音を開始", "Start Recording"), action: #selector(toggleRecording), keyEquivalent: "")
         recordMenu.target = self
@@ -78,12 +87,39 @@ final class VoiceInput: NSObject {
         menu.addItem(.separator())
         menu.addItem(withTitle: L("KoeTane を終了", "Quit KoeTane"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menuItem.menu = menu
-        for (key, shortcut) in [("recording", store.settings.recordingShortcut), ("history", store.settings.historyShortcut)] {
-            do { hotKeys[key] = try register(shortcut, key: key) }
-            catch { failedShortcut = true }
+    }
+
+    @objc private func selectionChanged() {
+        guard state.canCancel, hud.selectedAI != AICorrection.shared.selection else { return }
+        refreshAIChoices()
+    }
+
+    @objc private func connectionsChanged() {
+        if state.canCancel { refreshAIChoices() }
+        if let pendingAI, !AICorrection.shared.choices.contains(pendingAI) {
+            self.pendingAI = nil
+            if state == .finishing, let correctionPhase {
+                hud.showProcessing(correctionPhase, twoSteps: false)
+            }
         }
-        updateModifierMonitoring()
+    }
+
+    private func refreshAIChoices() {
+        let service = AICorrection.shared
+        hud.setAIChoices(service.choices, selected: service.selection)
+    }
+
+    private func refreshLanguage() {
+        NSApp.mainMenu = MainMenu.build()
+        rebuildStatusMenu()
+        if historyPanel?.isVisible == true { historyPanel?.orderOut(nil) }
+        historyPanel = nil
+        floatingHistory = nil
+        workspace = nil
+        hud.refreshLanguage()
+        if state == .recording { refreshRecordingControls() }
         updateState()
+        onOpenSettings?()
     }
 
     func makeWorkspace() -> VoiceWorkspace {
@@ -92,8 +128,9 @@ final class VoiceInput: NSObject {
         view.history.onRecord = { [weak self] in self?.toggleRecording() }
         view.history.onPaste = { [weak self] text in self?.copy(text) }
         view.preferences.canRequestInputPermission = { [weak self] in self?.state == .idle }
+        view.preferences.onLanguageChange = { [weak self] in self?.refreshLanguage() }
         view.preferences.onChange = { [weak self] settings in try self?.applySettings(settings) }
-        view.preferences.onCapture = { [weak self] active in self?.capturingShortcut = active }
+        view.preferences.onCapture = { [weak self] active in self?.setShortcutCapture(active) }
         view.preferences.onSound = { [weak self] value in self?.play(value) }
         if failedShortcut { view.preferences.warnShortcutConflict() }
         workspace = view
@@ -103,8 +140,57 @@ final class VoiceInput: NSObject {
 
     @objc private func openSettings() { onOpenSettings?() }
 
-    private func register(_ shortcut: VoiceShortcut, key: String) throws -> UInt32? {
+    private var activeShortcuts: [(ShortcutAction, KeyPath<VoiceSettings, VoiceShortcut>)] {
+        var shortcuts: [(ShortcutAction, KeyPath<VoiceSettings, VoiceShortcut>)] = [
+            (.recording, \.recordingShortcut), (.history, \.historyShortcut)
+        ]
+        if state.canCancel { shortcuts.append((.cancel, \.cancelShortcut)) }
+        return shortcuts
+    }
+
+    private func installShortcuts() {
+        failedShortcut = false
+        for (key, path) in activeShortcuts {
+            installShortcut(store.settings[keyPath: path], key: key)
+        }
+        updateModifierMonitoring()
+    }
+
+    private func installShortcut(_ shortcut: VoiceShortcut, key: ShortcutAction) {
+        do { hotKeys[key] = try register(shortcut, key: key) }
+        catch {
+            failedShortcut = true
+            workspace?.preferences.warnShortcutConflict()
+            menuItem?.button?.toolTip = shortcut.title + "  " + error.localizedDescription
+        }
+    }
+
+    private func updateCancelShortcut() {
+        guard !capturingShortcut else { return }
+        let shortcut = store.settings.cancelShortcut
+        if state.canCancel {
+            installShortcut(shortcut, key: .cancel)
+        } else {
+            KeyEventHub.shared.unregisterHotKey(hotKeys.removeValue(forKey: .cancel))
+        }
+        if shortcut.isModifierOnly { updateModifierMonitoring() }
+    }
+
+    private func setShortcutCapture(_ active: Bool) {
+        capturingShortcut = active
+        if active {
+            // Carbon に奪われるキーも、設定中は入力欄に届くようにする。
+            for id in hotKeys.values { KeyEventHub.shared.unregisterHotKey(id) }
+            hotKeys.removeAll()
+            KeyEventHub.shared.stopMonitoringModifiers()
+        } else {
+            installShortcuts()
+        }
+    }
+
+    private func register(_ shortcut: VoiceShortcut, key: ShortcutAction) throws -> UInt32? {
         guard !shortcut.isModifierOnly else { return nil }
+        guard !shortcut.isPlainEscape else { throw makeError(L("Esc は修飾キーと組み合わせてください。", "Combine Esc with a modifier.")) }
         return try KeyEventHub.shared.registerHotKey(keyCode: shortcut.keyCode, flags: shortcut.flags) { [weak self] in
             guard let self, !self.capturingShortcut else { return }
             self.gesture.interrupt()
@@ -112,14 +198,17 @@ final class VoiceInput: NSObject {
         }
     }
 
-    private func performShortcut(_ key: String) {
-        if key == "recording" { toggleRecording() }
-        else { showHistory() }
+    private func performShortcut(_ key: ShortcutAction) {
+        switch key {
+        case .recording: toggleRecording()
+        case .cancel: cancelRecording()
+        case .history: showHistory()
+        }
     }
 
     private func updateModifierMonitoring() {
         let settings = store.settings
-        let needed = settings.recordingShortcut.isModifierOnly || settings.historyShortcut.isModifierOnly
+        let needed = activeShortcuts.contains { settings[keyPath: $0.1].isModifierOnly }
         gesture = VoiceShortcut.Gesture()
         if needed {
             KeyEventHub.shared.monitorModifiers { [weak self] event in self?.handleModifierGesture(event) }
@@ -136,7 +225,8 @@ final class VoiceInput: NSObject {
         }
         guard event.type == .flagsChanged,
               let tap = gesture.update(event.modifierFlags, at: event.timestamp) else { return }
-        for (key, shortcut) in [("recording", store.settings.recordingShortcut), ("history", store.settings.historyShortcut)] {
+        for (key, path) in activeShortcuts {
+            let shortcut = store.settings[keyPath: path]
             guard shortcut.conflicts(with: tap) else { continue }
             if shortcut.doubleTap == true && tap.doubleTap != true { return }
             gesture = VoiceShortcut.Gesture()
@@ -146,28 +236,21 @@ final class VoiceInput: NSObject {
     }
 
     private func applySettings(_ settings: VoiceSettings) throws {
-        let previousModel = store.settings.model
         let muteChanged = (settings.muteSpeakersDuringRecording == true) != (store.settings.muteSpeakersDuringRecording == true)
-        let record = settings.recordingShortcut, history = settings.historyShortcut
-        guard !record.conflicts(with: history) else { throw makeError(L("録音と履歴には異なるショートカットを設定してください。", "Choose different shortcuts for recording and history.")) }
-        for shortcut in [record, history] {
-            if shortcut.isSingleCommand {
-                throw makeError(L("⌘ は2回押すか、ほかのキーと組み合わせてください。", "Double-tap ⌘ or combine it with another key."))
-            }
-        }
-        var new: [String: UInt32] = [:]
-        var changes: [String] = []
+        if let message = settings.shortcutError { throw makeError(message) }
+        var new: [ShortcutAction: UInt32] = [:]
+        var changes: [ShortcutAction] = []
         do {
-            for (key, before, after) in [
-                ("recording", store.settings.recordingShortcut, record),
-                ("history", store.settings.historyShortcut, history)
-            ] {
+            for (key, path) in activeShortcuts {
+                let before = store.settings[keyPath: path]
+                let after = settings[keyPath: path]
                 guard before != after || (!after.isModifierOnly && hotKeys[key] == nil) else { continue }
                 changes.append(key)
                 new[key] = try register(after, key: key)
             }
             try store.saveSettings(settings)
-            if state == .recording || state == .authorizing {
+            if state.canCancel || state == .authorizing {
+                hud.cancelShortcut = settings.cancelShortcut
                 hud.setLayout(mode: settings.previewMode ?? .three, items: settings.barItems)
             }
         } catch {
@@ -183,14 +266,7 @@ final class VoiceInput: NSObject {
             speaker.setMuted(settings.muteSpeakersDuringRecording == true)
             refreshSpeaker()
         }
-        if previousModel != settings.model, state == .recording, canCorrect,
-           let next = VoiceModel(rawValue: settings.model), next.usesWhisper != recordingModel.usesWhisper {
-            // 録音中のプレビュー言語を変えずに、停止時の補正だけを切り替える。
-            var current = settings
-            recordingModel = current.setCorrection(next.usesWhisper, for: recordingModel)
-            capture?.setModel(recordingModel)
-            refreshRecordingControls()
-        }
+        if muteChanged && state == .editing { muteOnResume = settings.muteSpeakersDuringRecording == true }
         updateState()
     }
 
@@ -204,6 +280,7 @@ final class VoiceInput: NSObject {
             guard !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
             beginRecording()
         case .recording: endRecording()
+        case .editing: resumeAtSelection()
         case .authorizing, .finishing: break
         }
     }
@@ -215,12 +292,10 @@ final class VoiceInput: NSObject {
         menuItem.button?.toolTip = nil
         target = NSWorkspace.shared.frontmostApplication
         recordingSettings = store.settings
-        recordingModel = VoiceModel(rawValue: recordingSettings.model) ?? .appleJapanese
-        canCorrect = WhisperTranscriber.isInstalled
-        if !canCorrect && recordingModel.usesWhisper {
-            recordingModel = recordingModel == .whisperEnglish ? .appleEnglish : .appleJapanese
-        }
+        draft = nil
+        recordingModel = recordingSettings.liveModel
         state = .authorizing
+        hud.cancelShortcut = recordingSettings.cancelShortcut
         hud.show(mode: recordingSettings.previewMode ?? .three, items: recordingSettings.barItems)
         hud.setStatus(L("マイクの準備中", "Preparing microphone…"))
         updateState()
@@ -239,28 +314,84 @@ final class VoiceInput: NSObject {
         } catch { log(name, "dictionary read failure") }
         let vocabulary = store.replacements.map(\.replacement).filter { !$0.isEmpty }
         do {
-            let mute = store.settings.muteSpeakersDuringRecording == true
+            let mute = state == .editing ? muteOnResume : store.settings.muteSpeakersDuringRecording == true
             speaker.begin(mute: mute)
             if !mute { play(recordingSettings.startSound) }
-            try engine.start(model: recordingModel, microphone: recordingSettings.microphoneUID,
+            try engine.start(model: recordingModel,
+                             microphone: recordingSettings.microphoneUID,
                              vocabulary: vocabulary, onText: { [weak self] text in
                 guard let self, self.state == .recording else { return }
-                self.hud.update(text: text)
+                self.showRecognition(text)
             }, onProcessing: { [weak self] in
                 self?.beginFinishing()
                 self?.speaker.end()
             }, onFinish: { [weak self] text, note in
                 self?.finishRecording(text: text, note: note)
             })
+            if state == .editing {
+                hud.closeEditor()
+                showRecognition("")
+            }
             startedAt = Date()
             state = .recording
+            refreshAIChoices()
             refreshRecordingControls()
             timer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] _ in
-                guard let self, let capture = self.capture else { return }
-                self.hud.update(level: capture.level, duration: Date().timeIntervalSince(self.startedAt))
+                MainActor.assumeIsolated {
+                    guard let self, let capture = self.capture else { return }
+                    self.hud.update(level: capture.level, duration: self.recordedDuration + Date().timeIntervalSince(self.startedAt))
+                }
             }
             updateState()
-        } catch { fail(error.localizedDescription) }
+        } catch {
+            if state == .editing {
+                engine.cancel()
+                capture = nil
+                speaker.end()
+                hud.showResumeError()
+            } else { fail(error.localizedDescription) }
+        }
+    }
+
+    private func showRecognition(_ speech: String) {
+        let text = draft?.inserting(speech) ?? speech
+        let insertion = draft.map { $0.selection.location + speech.utf16.count }
+        hud.update(text: text, insertion: insertion)
+    }
+
+    private func endSegment() {
+        recordedDuration += Date().timeIntervalSince(startedAt)
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func pauseForEditing() -> Bool {
+        guard state == .recording else { return false }
+        if draft == nil { target = NSWorkspace.shared.frontmostApplication }
+        state = .editing
+        endSegment()
+        capture?.cancel()
+        capture = nil
+        muteOnResume = speaker.isAvailable ? speaker.isMuted : store.settings.muteSpeakersDuringRecording == true
+        speaker.end()
+        updateState()
+        return true
+    }
+
+    private func resumeAtSelection() {
+        guard state == .editing else { return }
+        draft = hud.editedDraft()
+        startCapture()
+    }
+
+    private func confirmEdits() {
+        guard state == .editing else { return }
+        let edited = hud.editedDraft()
+        draft = nil
+        pendingAI = hud.selectedAI
+        state = .finishing
+        hud.closeEditor()
+        finishRecording(text: edited.text, note: nil)
     }
 
     private func refreshSpeaker() {
@@ -270,17 +401,8 @@ final class VoiceInput: NSObject {
 
     private func refreshRecordingControls() {
         guard state == .recording else { return }
-        hud.showRecording(microphoneUID: recordingSettings.microphoneUID, useWhisper: recordingModel.usesWhisper)
+        hud.showRecording(microphoneUID: recordingSettings.microphoneUID)
         refreshSpeaker()
-        if !canCorrect && WhisperTranscriber.isInstalled { hud.deferCorrection() }
-    }
-
-    private func changeCorrection(_ enabled: Bool) {
-        guard state == .recording else { return }
-        var settings = store.settings
-        recordingModel = settings.setCorrection(enabled, for: recordingModel)
-        capture?.setModel(recordingModel)
-        saveRecordingPreferences(settings)
     }
 
     private func changeMicrophone(_ uid: String) {
@@ -307,13 +429,17 @@ final class VoiceInput: NSObject {
     }
 
     func prepareForTermination() {
+        correctionTask?.cancel()
         capture?.cancel()
         speaker.end()
+        hud.hide()
     }
 
     private func cancelRecording() {
-        guard state == .recording else { return }
+        guard state.canCancel else { return }
         state = .idle
+        draft = nil
+        pendingAI = nil
         timer?.invalidate()
         timer = nil
         hud.hide()
@@ -333,12 +459,16 @@ final class VoiceInput: NSObject {
 
     private func beginFinishing() {
         guard state == .recording else { return }
-        target = NSWorkspace.shared.frontmostApplication
+        if draft == nil { target = NSWorkspace.shared.frontmostApplication }
+        pendingAI = hud.selectedAI
         state = .finishing
-        recordedDuration = Date().timeIntervalSince(startedAt)
-        timer?.invalidate()
-        timer = nil
-        hud.hide()
+        endSegment()
+        if pendingAI != nil {
+            correctionPhase = .apple
+            hud.showProcessing(.apple, twoSteps: true)
+        } else {
+            hud.hide()
+        }
         updateState()
     }
 
@@ -347,6 +477,41 @@ final class VoiceInput: NSObject {
         timer?.invalidate()
         timer = nil
         capture = nil
+        let merged = draft?.inserting(text) ?? text
+        draft = nil
+        let original = merged.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let choice = pendingAI, !original.isEmpty else {
+            deliverTranscript(original, note: note)
+            return
+        }
+        pendingAI = nil
+        let phase = CorrectionPhase.ai(choice)
+        let hadRecognition = correctionPhase == .apple
+        correctionPhase = phase
+        hud.showProcessing(phase, twoSteps: hadRecognition, transcript: original)
+        correctionTask = Task { [weak self] in
+            do {
+                let corrected = try await AICorrection.shared.correct(original, using: choice)
+                guard !Task.isCancelled else { return }
+                self?.deliverTranscript(corrected, note: note)
+            } catch {
+                guard !Task.isCancelled else { return }
+                let fallback = L("AI補正前の文章を使いました。", "Used the original transcript. ")
+                self?.deliverTranscript(original, note: fallback + AIError(error).localizedDescription)
+            }
+        }
+        updateState()
+    }
+
+    // 辞書の語句は送信せず、最後にこの Mac で置換する。
+    private func deliverTranscript(_ text: String, note: String?) {
+        guard state == .finishing else { return }
+        defer {
+            correctionPhase = nil
+            hud.hide()
+        }
+        correctionTask = nil
+        pendingAI = nil
         let corrected = store.corrected(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !corrected.isEmpty else {
             state = .idle
@@ -359,7 +524,7 @@ final class VoiceInput: NSObject {
         )
         let source = target?.localizedName ?? "KoeTane"
         if store.settings.saveHistory != false {
-            store.add(VoiceRecord(date: Date(), text: corrected, model: recordingModel.title,
+            store.add(VoiceRecord(date: Date(), text: corrected, model: recordingModel.rawValue,
                                   source: source, duration: recordedDuration))
         }
         state = .idle
@@ -421,12 +586,18 @@ final class VoiceInput: NSObject {
         switch state {
         case .idle: title = L("録音開始", "Start Recording"); active = true
         case .recording: title = L("録音停止", "Stop Recording"); active = true
+        case .editing: title = L("録音を再開", "Resume recording"); active = true
         case .authorizing: title = L("準備中", "Preparing…"); active = false
-        case .finishing: title = L("文字起こし中", "Transcribing…"); active = false
+        case .finishing:
+            title = correctionPhase?.title ?? L("文字起こし中", "Transcribing…")
+            active = false
         }
         recordMenu?.title = title + "  " + store.settings.recordingShortcut.title
         recordMenu?.isEnabled = active
         historyMenu?.title = L("音声入力履歴  ", "Dictation History  ") + store.settings.historyShortcut.title
+        menuItem?.length = correctionTask == nil ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        menuItem?.button?.imagePosition = correctionTask == nil ? .imageOnly : .imageLeading
+        menuItem?.button?.title = correctionTask == nil ? "" : " AI…"
         menuItem?.button?.image = NSImage(systemSymbolName: state == .finishing ? "ellipsis.circle" : (state == .recording ? "mic.fill" : "mic"),
                                            accessibilityDescription: title)
         menuItem?.button?.contentTintColor = state == .recording ? .systemRed : nil

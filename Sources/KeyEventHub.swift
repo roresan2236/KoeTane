@@ -38,9 +38,11 @@ final class KeyEventHub {
                 let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
                                                EventParamType(typeEventHotKeyID), nil,
                                                MemoryLayout<EventHotKeyID>.size, nil, &id)
+                let key = id.id
                 guard status == noErr, id.signature == 0x4B54414E,
-                      let callback = KeyEventHub.shared.hotKeys[id.id]?.1 else { return OSStatus(eventNotHandledErr) }
-                DispatchQueue.main.async { callback() }
+                      KeyEventHub.shared.hotKeys[key] != nil else { return OSStatus(eventNotHandledErr) }
+                // 録音終了や設定の変更で解除されたキーを次の録音に持ち越さない。
+                DispatchQueue.main.async { KeyEventHub.shared.hotKeys[key]?.1() }
                 return noErr
             }, 1, &type, nil, &hotKeyHandler)
             guard status == noErr else { throw shortcutError(status) }

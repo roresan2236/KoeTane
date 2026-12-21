@@ -3,12 +3,13 @@ import AppKit
 final class FirstRun: NSView {
     private let store: VoiceStore
     private let recording = ShortcutCaptureButton()
+    private let cancel = ShortcutCaptureButton()
     private let history = ShortcutCaptureButton()
     private let language = NSPopUpButton()
     private let speech = NSPopUpButton()
     private let error = Style.label("", size: 12, color: .systemOrange)
     private let saveHistory = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let models = VoiceModel.allCases.filter { !$0.usesWhisper }
+    private let models = VoiceModel.allCases
     var onDone: (() -> Void)?
 
     init(store: VoiceStore) {
@@ -17,17 +18,14 @@ final class FirstRun: NSView {
         wantsLayer = true
         layer?.backgroundColor = Style.canvas.cgColor
         recording.shortcut = store.settings.recordingShortcut
+        cancel.shortcut = store.settings.cancelShortcut
         history.shortcut = store.settings.historyShortcut
         recording.onChange = { _ in true }
+        cancel.onChange = { _ in true }
         history.onChange = { _ in true }
         saveHistory.state = store.settings.saveHistory == false ? .off : .on
-        language.addItems(withTitles: ["日本語", "English"])
-        language.selectItem(at: L("ja", "en") == "ja" ? 0 : 1)
         language.target = self
         language.action = #selector(changeLanguage)
-        speech.addItems(withTitles: models.map { $0.languageName })
-        let preferred = VoiceModel(rawValue: store.settings.model) ?? .appleJapanese
-        if let i = models.firstIndex(where: { $0.locale == preferred.locale }) { speech.selectItem(at: i) }
         render()
     }
 
@@ -39,10 +37,19 @@ final class FirstRun: NSView {
     }
 
     private func render() {
-        for control in [language, speech, recording, history, saveHistory] { control.removeFromSuperview() }
+        for control in [language, speech, recording, cancel, history, saveHistory] { control.removeFromSuperview() }
         subviews.forEach { $0.removeFromSuperview() }
         error.removeFromSuperview()
         error.stringValue = ""
+        language.removeAllItems()
+        language.addItems(withTitles: interfaceLanguageNames)
+        language.selectItem(at: L("ja", "en") == "ja" ? 0 : 1)
+        let index = speech.indexOfSelectedItem
+        let preferred = store.settings.liveModel
+        speech.removeAllItems()
+        speech.addItems(withTitles: models.map(\.languageName))
+        speech.selectItem(at: models.indices.contains(index) ? index : (models.firstIndex { $0.locale == preferred.locale } ?? 0))
+        for button in [recording, cancel, history] { button.title = button.shortcut.title }
         let icon = NSImageView(image: NSApp.applicationIconImage)
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.widthAnchor.constraint(equalToConstant: 68).isActive = true
@@ -60,6 +67,7 @@ final class FirstRun: NSView {
         ])
         let keys = Style.card(L("ショートカット", "Shortcuts"), symbol: "keyboard", rows: [
             Style.recordingRow(recording),
+            Style.cancelRecordingRow(cancel),
             Style.row(L("履歴を開く", "Open history"), history)
         ])
         saveHistory.title = L("文字起こしの履歴をこのMacに保存する", "Save transcripts on this Mac")
@@ -77,29 +85,26 @@ final class FirstRun: NSView {
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            locale.widthAnchor.constraint(equalToConstant: 450),
+            locale.widthAnchor.constraint(equalToConstant: 500),
             keys.widthAnchor.constraint(equalTo: locale.widthAnchor),
             button.widthAnchor.constraint(equalTo: locale.widthAnchor)
         ])
     }
 
     @objc private func save() {
-        guard !recording.shortcut.conflicts(with: history.shortcut) else {
-            error.stringValue = L("異なるキーを設定してください。", "Choose two different shortcuts.")
-            return
-        }
-        guard ![recording, history].contains(where: { $0.shortcut.isSingleCommand }) else {
-            error.stringValue = L("⌘ は2回押すか、ほかのキーと組み合わせてください。", "Double-tap ⌘ or combine it with another key.")
-            return
-        }
         var settings = store.settings
         if models.indices.contains(speech.indexOfSelectedItem) {
             let chosen = models[speech.indexOfSelectedItem]
-            if VoiceModel(rawValue: settings.model)?.locale != chosen.locale { settings.model = chosen.rawValue }
+            settings.selectLiveModel(chosen)
         }
         settings.saveHistory = saveHistory.state == .on
         settings.recordingShortcut = recording.shortcut
+        settings.cancelShortcut = cancel.shortcut
         settings.historyShortcut = history.shortcut
+        if let message = settings.shortcutError {
+            error.stringValue = message
+            return
+        }
         do {
             try store.saveSettings(settings)
             UserDefaults.standard.set(true, forKey: "configured")

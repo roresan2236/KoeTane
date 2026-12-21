@@ -74,6 +74,7 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let detail = Style.label("", size: 14, weight: .semibold)
     private let source = Style.label("", size: 12, color: .secondaryLabelColor)
     private let stats = Style.label("", size: 12, color: .secondaryLabelColor)
+    private let heading = Style.label(L("音声入力履歴", "Dictation History"), size: 21, weight: .semibold)
     private let count = Style.label("", size: 12, weight: .medium)
     private let recordButton = NSButton()
     private let copyButton = NSButton()
@@ -140,8 +141,15 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
         if compact { window?.backgroundColor = Style.canvas }
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let text = newSize.width < 710 ? L("履歴", "History") : L("音声入力履歴", "Dictation History")
+        if heading.stringValue != text { heading.stringValue = text }
+    }
+
     private func makeHeader() -> NSStackView {
-        let heading = Style.label(L("音声入力履歴", "Dictation History"), size: 21, weight: .semibold)
+        count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        count.lineBreakMode = .byTruncatingTail
         let limitTitle = Style.label(L("保存上限", "Keep"), size: 12, color: .secondaryLabelColor)
         limit.target = self
         limit.action = #selector(changeLimit)
@@ -297,7 +305,7 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let record = rows[row]
         let title = Style.label(String(record.text.prefix(150)).components(separatedBy: .newlines).joined(separator: " "), weight: .medium)
-        let sub = Style.label(record.date.formatted(.dateTime.month().day().hour().minute()) + "   ·   " + record.source,
+        let sub = Style.label(record.date.formatted(.dateTime.month().day().hour().minute().locale(.koeTaneUI)) + "   ·   " + record.source,
                               size: 11, color: .secondaryLabelColor)
         let stack = NSStackView(views: [title, sub])
         stack.orientation = .vertical
@@ -338,8 +346,8 @@ final class VoiceHistoryView: NSView, NSTableViewDataSource, NSTableViewDelegate
             return
         }
         if chosen.count == 1 {
-            detail.stringValue = first.date.formatted(date: .abbreviated, time: .shortened)
-            source.stringValue = first.source + "    ·    " + first.model
+            detail.stringValue = first.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: .koeTaneUI))
+            source.stringValue = first.source + "    ·    " + VoiceModel.historyTitle(first.model)
         } else {
             detail.stringValue = L("\(chosen.count) 件を選択中", "\(chosen.count) selected")
             source.stringValue = L("⌘C で上から順にまとめてコピー", "⌘C copies these entries from top to bottom")

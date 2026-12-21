@@ -14,7 +14,7 @@ enum MainMenu {
         mainMenu.addItem(submenuItem(windowMenu))
         NSApp.windowsMenu = windowMenu
         let help = NSMenu(title: L("ヘルプ", "Help"))
-        help.addItem(withTitle: L("使い方・Whisper の設定・開発を応援する…", "Guide, Whisper Setup & Support…"), action: #selector(AppDelegate.openGuide), keyEquivalent: "")
+        help.addItem(withTitle: L("使い方・開発を応援する…", "Guide & Support…"), action: #selector(AppDelegate.openGuide), keyEquivalent: "")
         mainMenu.addItem(submenuItem(help))
         NSApp.helpMenu = help
         return mainMenu

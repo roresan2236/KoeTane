@@ -83,6 +83,13 @@ enum Style {
         return row(L("録音開始・停止（シーケンスも登録可能）", "Start / stop (double-taps supported)"), control)
     }
 
+    static func cancelRecordingRow(_ control: NSButton) -> NSStackView {
+        let label = L("録音をキャンセル", "Cancel recording")
+        control.setAccessibilityLabel(label)
+        control.toolTip = L("録音中だけ有効です。入力内容は破棄されます。", "Only active during recording. Discards the transcript.")
+        return row(label, control)
+    }
+
     static func card(_ name: String, symbol: String, rows: [NSView]) -> NSStackView {
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         let heading = NSStackView(views: [icon, label(name, size: 14, weight: .semibold)])

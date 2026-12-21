@@ -10,7 +10,6 @@ for lang in ja en; do
   mkdir -p "$app/Contents/Resources/$lang.lproj"
   cp "Resources/$lang.lproj/InfoPlist.strings" "$app/Contents/Resources/$lang.lproj/"
 done
-cp Scripts/setup-whisper.sh Scripts/requirements.txt "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/"
 swift Scripts/Icon.swift "$stage/KoeTane.iconset"
 iconutil -c icns "$stage/KoeTane.iconset" -o "$app/Contents/Resources/KoeTane.icns"
