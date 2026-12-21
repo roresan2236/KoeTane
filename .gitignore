@@ -1,0 +1,11 @@
+build/
+.DS_Store
+.env*
+*.xcuserstate
+*.p12
+*.pem
+*.key
+*.dmg
+*.app/
+Voice*.json
+*.log
