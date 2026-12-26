@@ -164,6 +164,26 @@ struct VoiceSettings: Codable {
     }
     var microphoneUID = ""
     var model = VoiceModel.defaultJapanese.rawValue
+    var performanceMode: PerformanceMode?
+    var modelBeforeLight: String?
+    var performance: PerformanceMode { performanceMode ?? .recommended }
+
+    mutating func selectPerformance(_ mode: PerformanceMode, available: [VoiceModel]) {
+        performanceMode = mode
+        if mode == .light {
+            if !liveModel.usesAppleSpeech && available.contains(.appleJapanese) {
+                modelBeforeLight = model
+                selectLiveModel(.appleJapanese)
+            }
+        } else if let previous = modelBeforeLight {
+            modelBeforeLight = nil
+            if liveModel == .appleJapanese, let restored = VoiceModel(rawValue: previous),
+               available.contains(restored) {
+                selectLiveModel(restored)
+            }
+        }
+    }
+
     var lastAppleModel: String?
     var startSound = "Tink"
     var stopSound = "Pop"
@@ -249,7 +269,14 @@ final class VoiceStore {
     private(set) var vocabulary: [String] = []
 
     init() {
-        settings = (try? VoiceFiles.read(VoiceSettings.self, from: VoiceFiles.settings)) ?? VoiceSettings()
+        if let saved = try? VoiceFiles.read(VoiceSettings.self, from: VoiceFiles.settings) {
+            settings = saved
+        } else {
+            settings = VoiceSettings()
+            if settings.performance == .light {
+                settings.selectPerformance(.light, available: VoiceModel.availableLiveModels)
+            }
+        }
         // 以後ほかのキーを編集しても、初期表示したキャンセルキーを維持する。
         settings.selectLiveModel(settings.liveModel)
         let cancel = settings.cancelShortcut

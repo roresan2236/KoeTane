@@ -95,6 +95,7 @@ final class FirstRun: NSView {
         var settings = store.settings
         if models.indices.contains(speech.indexOfSelectedItem) {
             let chosen = models[speech.indexOfSelectedItem]
+            if chosen != settings.liveModel { settings.modelBeforeLight = nil }
             settings.selectLiveModel(chosen)
         }
         settings.saveHistory = saveHistory.state == .on

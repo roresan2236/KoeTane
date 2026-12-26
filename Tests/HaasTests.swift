@@ -3,6 +3,8 @@ import AVFoundation
 
 @main
 struct HaasTests {
+    static let engine = HaasEngine(idleTimeout: .milliseconds(500))
+
     static func audio(_ path: String) throws -> [AVAudioPCMBuffer] {
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
         var chunks: [AVAudioPCMBuffer] = []
@@ -29,8 +31,8 @@ struct HaasTests {
         let current = UUID()
         var partials = 0
         return await withCheckedContinuation { result in
-            let recording = HaasEngine.shared.record(vocabulary: vocabulary,
-                                                      phrase: previous.isEmpty ? current : UUID()) { update in
+            let recording = engine.record(vocabulary: vocabulary,
+                                          phrase: previous.isEmpty ? current : UUID()) { update in
                 switch update {
                 case .failed: fatalError("Haas inference failed")
                 case let .transcript(phrase, text, final):
@@ -65,8 +67,8 @@ struct HaasTests {
         let one = try audio(CommandLine.arguments[1])
         let two = try audio(CommandLine.arguments[2])
         let blank = silence(one[0].format)
-        let engine = HaasEngine.shared
-        engine.prepare(for: .haasJapanese)
+        precondition(engine.status == .idle)
+        engine.prepareForRecording()
         let silent = await run([blank])
         precondition(silent.isEmpty)
         let cancelled = engine.record(vocabulary: [], phrase: UUID()) { _ in fatalError("Stale result") }
@@ -82,8 +84,14 @@ struct HaasTests {
         let long = await run(Array(repeating: one + [blank], count: count).flatMap { $0 })
         precondition(long.components(separatedBy: "公園").count == count + 1)
         precondition(long.components(separatedBy: "買い物").count == count + 1)
-        engine.prepare(for: .appleJapanese)
-        print("Haas silence, cancel/restart, format change, editing and long speech OK")
+        precondition(engine.status == .ready)
+        try await Task.sleep(for: .seconds(1))
+        precondition(engine.status == .idle)
+        let restarted = await run(two)
+        precondition(restarted.contains("図書館"))
+        engine.unload()
+        precondition(engine.status == .idle)
+        print("Haas silence, cancel/restart, format change, editing, long speech and idle release OK")
     }
 }
 #endif

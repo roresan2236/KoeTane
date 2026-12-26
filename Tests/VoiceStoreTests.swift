@@ -2,6 +2,14 @@
 import Foundation
 
 func checkVoiceStore() throws {
+    var settings = VoiceSettings()
+    settings.selectLiveModel(.appleEnglish)
+    for mode in PerformanceMode.allCases {
+        settings.selectPerformance(mode, available: [.appleEnglish, .appleJapanese])
+        let saved = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(VoiceSettings.self, from: saved)
+        precondition(restored.performance == mode && restored.liveModel == .appleEnglish)
+    }
     let store = VoiceStore()
     defer { try? FileManager.default.removeItem(at: VoiceFiles.directory) }
     try store.saveDictionary([VoiceReplacement(original: "もも", replacement: "桃")])

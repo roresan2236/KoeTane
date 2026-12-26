@@ -99,6 +99,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
     private let cancel = ShortcutCaptureButton()
     private let history = ShortcutCaptureButton()
     private let microphone = NSPopUpButton()
+    private let performance = NSPopUpButton()
     private let model = NSPopUpButton()
     #if KOETANE_HAAS
     private let modelStatus = Style.label("", size: 12, color: .secondaryLabelColor)
@@ -159,6 +160,9 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             item.target = self
             item.action = #selector(changed)
         }
+        performance.addItems(withTitles: PerformanceMode.allCases.map(\.title))
+        performance.target = self
+        performance.action = #selector(changePerformance)
         permissions.target = self
         permissions.action = #selector(openPermissions)
         permissions.bezelStyle = .rounded
@@ -210,6 +214,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
                                  target: self, action: #selector(customizeBar))
         return PreferencesLayout.section(L("録音中", "Recording"), symbol: "waveform", rows: [
             PreferencesLayout.row(L("マイク", "Microphone"), microphone, refreshMic),
+            PreferencesLayout.row(L("パフォーマンス", "Performance"), performance),
             recognitionRow(),
             PreferencesLayout.row(L("文字とボタン", "Text and controls"), customize)
         ])
@@ -433,6 +438,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             microphone.addItem(withTitle: L("未接続のマイク", "Disconnected microphone"))
             microphone.selectItem(at: microphone.numberOfItems - 1)
         } else { microphone.selectItem(at: 0) }
+        performance.selectItem(withTitle: settings.performance.title)
         models = VoiceModel.availableLiveModels
         model.removeAllItems()
         model.addItems(withTitles: models.map(\.title))
@@ -449,13 +455,26 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         replacements.state = settings.replacementsEnabled ? .on : .off
     }
 
+    @objc private func changePerformance() {
+        let index = performance.indexOfSelectedItem
+        guard PerformanceMode.allCases.indices.contains(index) else { return }
+        var settings = store.settings
+        settings.selectPerformance(PerformanceMode.allCases[index], available: models)
+        _ = apply(settings)
+        refresh()
+    }
+
     @objc private func changed() {
         let enablingPaste = autoPaste.state == .on && !store.settings.autoPaste
         var settings = store.settings
         let micIndex = microphone.indexOfSelectedItem
         if micIndex == 0 { settings.microphoneUID = "" }
         else if microphones.indices.contains(micIndex - 1) { settings.microphoneUID = microphones[micIndex - 1].uid }
-        if models.indices.contains(model.indexOfSelectedItem) { settings.selectLiveModel(models[model.indexOfSelectedItem]) }
+        if models.indices.contains(model.indexOfSelectedItem) {
+            let selected = models[model.indexOfSelectedItem]
+            if selected != settings.liveModel { settings.modelBeforeLight = nil }
+            settings.selectLiveModel(selected)
+        }
         settings.startSound = sounds[max(0, startSound.indexOfSelectedItem)]
         settings.stopSound = sounds[max(0, stopSound.indexOfSelectedItem)]
         settings.muteSpeakersDuringRecording = muteSpeakers.state == .on

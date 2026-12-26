@@ -5,8 +5,8 @@ import HaasCoreML
 /// モデルの準備と録音開始はメインスレッドから行い、ロードと推論だけを外に出す。
 final class HaasEngine {
     static let shared = HaasEngine()
-    // 1フレームは80ms。準備時と認識時で同じ処理幅・先読み幅を使う。
-    fileprivate static let streamWindow = (chunk: 1, right: 6)
+    // 160msずつ処理し、発話の続き480msを認識に使う。
+    fileprivate static let streamWindow = (chunk: 2, right: 6)
     static let statusChanged = Notification.Name("KoeTaneHaasStatusChanged")
     enum Status { case idle, loading, ready, unavailable }
     private(set) var status: Status = .idle {
@@ -29,11 +29,57 @@ final class HaasEngine {
     private var loader: Task<HaasTranscriber, Error>?
     private var lastRecording: Task<Void, Never>?
 
-    func prepare(for model: VoiceModel) {
-        if model == .haasJapanese && Self.isInstalled { _ = load() }
-        else {
-            loader = nil
-            status = .idle
+    private var idleRelease: Task<Void, Never>?
+    private var idleTimeout: Duration
+    private var underPressure = false
+    private let pressure = DispatchSource.makeMemoryPressureSource(
+        eventMask: [.normal, .warning, .critical], queue: .main)
+
+    init(idleTimeout: Duration = .seconds(60)) {
+        self.idleTimeout = idleTimeout
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.underPressure = !self.pressure.data.contains(.normal)
+            if self.underPressure { self.scheduleRelease() }
+        }
+        pressure.activate()
+    }
+
+    func configure(model: VoiceModel, mode: PerformanceMode) {
+        guard model == .haasJapanese else { unload(); return }
+        let changed = idleTimeout != mode.idleTimeout
+        idleTimeout = mode.idleTimeout
+        if mode == .high && !underPressure && loader == nil {
+            prepareForRecording()
+        } else if changed && loader != nil {
+            scheduleRelease()
+        }
+    }
+
+    func prepareForRecording() {
+        guard Self.isInstalled else { return }
+        _ = load()
+        // マイクの準備中に取り消した場合にも解放する。
+        scheduleRelease(preparing: true)
+    }
+
+    func unload() {
+        idleRelease?.cancel()
+        idleRelease = nil
+        loader = nil
+        status = .idle
+    }
+
+    private func scheduleRelease(preparing: Bool = false) {
+        idleRelease?.cancel()
+        idleRelease = Task { @MainActor [weak self, lastRecording, idleTimeout] in
+            await lastRecording?.value
+            if preparing || self?.underPressure == false {
+                do { try await Task.sleep(for: idleTimeout) }
+                catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            self?.unload()
         }
     }
 
@@ -72,6 +118,7 @@ final class HaasEngine {
             notify(update)
         }
         lastRecording = recording.worker
+        scheduleRelease()
         return recording
     }
 }

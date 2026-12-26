@@ -84,7 +84,7 @@ final class VoiceInput: NSObject {
         rebuildStatusMenu()
         installShortcuts()
         #if KOETANE_HAAS
-        HaasEngine.shared.prepare(for: store.settings.liveModel)
+        HaasEngine.shared.configure(model: store.settings.liveModel, mode: store.settings.performance)
         #endif
         updateState()
     }
@@ -265,7 +265,7 @@ final class VoiceInput: NSObject {
             }
             try store.saveSettings(settings)
             #if KOETANE_HAAS
-            HaasEngine.shared.prepare(for: settings.liveModel)
+            HaasEngine.shared.configure(model: settings.liveModel, mode: settings.performance)
             #endif
             if state.canCancel {
                 hud.cancelShortcut = settings.cancelShortcut
@@ -319,6 +319,9 @@ final class VoiceInput: NSObject {
         hud.show(mode: recordingSettings.transcriptMode, items: recordingSettings.barItems)
         hud.setStatus(L("マイクの準備中", "Preparing microphone…"))
         updateState()
+        #if KOETANE_HAAS
+        if recordingModel == .haasJapanese { HaasEngine.shared.prepareForRecording() }
+        #endif
         SpeechCapture.authorize(model: recordingModel) { [weak self] error in
             guard let self, self.state == .authorizing, self.sessionID == id else { return }
             if let error { self.fail(error); return }
@@ -377,7 +380,7 @@ final class VoiceInput: NSObject {
         timer = nil
         let waveform = items.contains(.wave)
         guard waveform || items.contains(.elapsed) else { return }
-        let interval = waveform ? 0.07 : 1.0
+        let interval = waveform ? store.settings.performance.meterInterval : 1.0
         let meter = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let capture = self.capture else { return }

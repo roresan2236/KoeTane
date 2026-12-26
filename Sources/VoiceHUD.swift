@@ -414,7 +414,9 @@ final class VoiceHUD: NSObject, ThemeObserver {
         } else if insertion == 0 {
             yOffset = 0
         }
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: yOffset))
+        let origin = NSPoint(x: 0, y: yOffset)
+        guard scroll.contentView.bounds.origin != origin else { return }
+        scroll.contentView.scroll(to: origin)
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
@@ -448,10 +450,14 @@ final class VoiceHUD: NSObject, ThemeObserver {
         let bottom: CGFloat = Style.theme.palette.light ? 47 : 43
         if !keepingHeight { setHeight(inlineText ? max(44, height + 12) : height + bottom + 12) }
         let y = inlineText ? floor((panel.frame.height - height) / 2) : bottom
-        scroll.frame = NSRect(x: left, y: y, width: width, height: height)
-        transcriptBackground.frame = scroll.frame.insetBy(dx: -7, dy: -5)
-        preview.minSize = NSSize(width: 0, height: height)
-        preview.setFrameSize(NSSize(width: textWidth, height: max(height, size.document)))
+        // 同じ行に文字が増えただけなら、録音バーの再配置とテキストの再レイアウトを避ける。
+        let frame = NSRect(x: left, y: y, width: width, height: height)
+        if scroll.frame != frame { scroll.frame = frame }
+        let background = frame.insetBy(dx: -7, dy: -5)
+        if transcriptBackground.frame != background { transcriptBackground.frame = background }
+        if preview.minSize.height != height { preview.minSize = NSSize(width: 0, height: height) }
+        let documentSize = NSSize(width: textWidth, height: max(height, size.document))
+        if preview.frame.size != documentSize { preview.setFrameSize(documentSize) }
     }
 
     private func setHeight(_ height: CGFloat) {

@@ -3,6 +3,38 @@ import AVFoundation
 import Speech
 import Accelerate
 
+enum PerformanceMode: String, Codable, CaseIterable {
+    case light, standard, high
+
+    static var recommended: Self {
+        ProcessInfo.processInfo.physicalMemory <= 8 * 1_073_741_824 ? .light : .standard
+    }
+
+    var title: String {
+        switch self {
+        case .light: return L("軽量", "Light")
+        case .standard: return L("標準", "Standard")
+        case .high: return L("高パフォーマンス", "High Performance")
+        }
+    }
+
+    var idleTimeout: Duration {
+        switch self {
+        case .light: return .seconds(30)
+        case .standard: return .seconds(60)
+        case .high: return .seconds(300)
+        }
+    }
+
+    var meterInterval: TimeInterval {
+        switch self {
+        case .light: return 0.15
+        case .standard: return 0.1
+        case .high: return 0.07
+        }
+    }
+}
+
 enum VoiceModel: String, CaseIterable {
     case appleJapanese = "apple-ja"
     #if KOETANE_HAAS
