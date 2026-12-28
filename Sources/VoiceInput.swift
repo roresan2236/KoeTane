@@ -344,8 +344,13 @@ final class VoiceInput: NSObject {
         do {
             let mute = store.settings.muteSpeakersDuringRecording == true
             speaker.begin(mute: mute)
+            let preview: ((String) -> Void)? = recordingSettings.transcriptMode == .hidden ? nil : { [weak self] text in
+                guard let self, self.state == .recording else { return }
+                self.hud.showPreview(text)
+            }
             try engine.start(model: recordingModel,
-                             vocabulary: recordingSettings.replacementsEnabled ? store.vocabulary : [], onText: { [weak self] text in
+                             vocabulary: recordingSettings.replacementsEnabled ? store.vocabulary : [],
+                             onPreview: preview, onText: { [weak self] text in
                 guard let self, self.state == .recording else { return }
                 self.hud.recognize(text)
             }, onProcessing: { [weak self] in

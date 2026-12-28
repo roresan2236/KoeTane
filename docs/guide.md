@@ -10,7 +10,7 @@ macOS 15 以降では、日本語の音声認識に [Haas-ja-v1.5](https://huggi
 macOS 14 や日本語以外の音声入力には、Apple のオンデバイス音声認識を使います。
 選べる言語は Mac によって異なります。
 
-1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.8.0-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.9.0-arm64.dmg` をダウンロードします。
 2. DMG を開き、`KoeTane.app` を `アプリケーション` にドラッグして起動します。
 3. 初回起動時に表示言語、認識モデル、録音・キャンセル・履歴のショートカット、履歴保存の有無を選んで `使い始める` を押します。
 4. 初めて録音するときに `マイク` を許可します。
@@ -26,10 +26,10 @@ macOS が起動を制限する場合があります。
 <details>
 <summary>ダウンロードしたファイルの整合性を確認する</summary>
 
-同じリリースの `KoeTane-0.8.0-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
+同じリリースの `KoeTane-0.9.0-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
 
 ```sh
-shasum -a 256 -c KoeTane-0.8.0-arm64.dmg.sha256
+shasum -a 256 -c KoeTane-0.9.0-arm64.dmg.sha256
 ```
 
 `OK` と表示されれば、ファイルの内容が配布元のチェックサムと一致しています。
@@ -73,13 +73,18 @@ shasum -a 256 -c KoeTane-0.8.0-arm64.dmg.sha256
 「リアルタイム認識」でモードごとの選択を変更できます。
 軽量に切り替えたときにHaasからAppleに変わった場合は、軽量を解除すると元のモデルに戻ります。
 録音中に認識モデルを変えると、次の録音から反映されます。
-HaasはAppleシリコンのNeural Engineを優先して使います。
+Haasは8ビット版のモデルを使います。
+最初にCPUで認識を始め、Neural Engineの準備ができたら次の発話から切り替えます。
 インストールや更新の後、初めてHaasを使うときは、どのモードでもバックグラウンドでモデルの準備を始めます。
 録音バーに「録音中 · Haasを準備しています…」と出ている間も話せます。
 準備が終わると、録音した音声の先頭から認識します。
+Haasの文字起こしはこのMac上の専用プロセスで行い、待機時間が過ぎるとプロセスを終了します。
 Macの空きメモリが少ないときは、認識中の処理が終わり次第、Haasを解放します。
 
 表示言語を変更しても認識言語は変わりません。
+Haasでは、話し始めの約0.5秒分の音声から最初の数文字を仮表示します。
+続きの音声を含めて認識すると表記が変わることがあります。
+仮表示だけの文字は編集や貼り付けの対象になりません。
 録音中の文章表示の初期値は `全文` です。
 改行や折り返しに合わせて表示が広がり、画面に収まりきらないときはスクロールできます。
 AI 補正中は録音バーに文章と選択したモデル名、進捗バーが表示されます。
@@ -222,7 +227,7 @@ zsh build.sh
 open build/KoeTane.app
 ```
 
-初回ビルドで GitHub から [HaasCoreML](https://github.com/third-intelligence/Haas-ASR/tree/main/ondevice/coreml)、Hugging Face から日本語モデル（約 1.30 GB）を取得して検証します。
+初回ビルドで GitHub から [HaasCoreML](https://github.com/third-intelligence/Haas-ASR/tree/main/ondevice/coreml)、Hugging Face から日本語モデル（約 666 MB）を取得して検証します。
 どちらも Apache License 2.0 で提供され、アプリ内にライセンスを同梱します。
 基本テストは `zsh Scripts/test.sh`、合成音声を使う認識テストは `zsh Scripts/test-haas.sh` で実行できます。
 自分でビルドしたアプリには配布版への自動更新は含まれません。

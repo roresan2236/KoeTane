@@ -3,9 +3,9 @@ emulate -LR zsh
 set -euo pipefail
 umask 077
 base='https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML/resolve/d94a9ea278fe0b23d2e4fcc3c4d5e11d547ee061'
-folder='Haas-ja-v1.5-fp16'
+folder='Haas-ja-v1.5-int8'
 parent=${1:-"${0:A:h:h}/build/haas-model"}
-list=${0:A:h}/haas-fp16.sha256
+list=${0:A:h}/haas-int8.sha256
 mkdir -p -- "$parent"
 cd -- "$parent"
 if [[ -e "$folder" || -L "$folder" ]]; then

@@ -263,6 +263,7 @@ final class SpeechCapture {
     private var pendingRequests: [SFSpeechAudioBufferRecognitionRequest] = []
     private var finishTimeout: DispatchWorkItem?
     private var onText: ((String) -> Void)?
+    private var onPreview: ((String) -> Void)?
     private var onFinish: ((String, String?) -> Void)?
     private var onProcessing: (() -> Void)?
     private var configurationObserver: NSObjectProtocol?
@@ -291,7 +292,7 @@ final class SpeechCapture {
         }
     }
 
-    func start(model: VoiceModel, vocabulary: [String],
+    func start(model: VoiceModel, vocabulary: [String], onPreview: ((String) -> Void)? = nil,
                onText: @escaping (String) -> Void, onProcessing: @escaping () -> Void,
                onFinish: @escaping (String, String?) -> Void) throws {
         if model.usesAppleSpeech {
@@ -302,6 +303,7 @@ final class SpeechCapture {
             self.recognizer = recognizer
         }
         self.vocabulary = vocabulary
+        self.onPreview = onPreview
         self.onText = onText
         self.onFinish = onFinish
         self.onProcessing = onProcessing
@@ -328,7 +330,13 @@ final class SpeechCapture {
     #if KOETANE_HAAS
     private func startHaas() {
         haasText = ""
-        haas = HaasEngine.shared.record(vocabulary: vocabulary, phrase: generation) { [weak self] update in
+        let preview: ((UUID, String) -> Void)? = onPreview.map { callback in
+            { [weak self] phrase, text in
+                guard let self, active, !finishing, generation == phrase, haasText.isEmpty else { return }
+                callback(text)
+            }
+        }
+        haas = HaasEngine.shared.record(vocabulary: vocabulary, phrase: generation, preview: preview) { [weak self] update in
             guard let self, self.active else { return }
             switch update {
             case let .transcript(phrase, text, final):
@@ -570,6 +578,7 @@ final class SpeechCapture {
         task?.cancel()
         task = nil
         onText = nil
+        onPreview = nil
         onFinish = nil
         onProcessing = nil
         recognizer = nil

@@ -96,6 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency ThemeO
     }
 }
 
+#if KOETANE_HAAS
+HaasWorker.runIfNeeded()
+#endif
 let app = NSApplication.shared
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate

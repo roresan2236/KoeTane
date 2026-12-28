@@ -37,6 +37,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
     private var isEditing: Bool { panel.editing }
     private var maxHeight: CGFloat = 500
     private var currentText = ""
+    private var provisionalText: String?
     private var mode = VoicePreviewMode.full
     private var barItems = Set(RecordingBarItem.allCases)
     private var visibleFrame = NSRect(x: 0, y: 0, width: 960, height: 680)
@@ -165,6 +166,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
         insertionIndex = nil
         showingControls = false
         currentText = ""
+        provisionalText = nil
         hasAIChoices = false
         aiPicker.selectItem(at: 0)
         status.stringValue = L("準備中", "Preparing…")
@@ -330,7 +332,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
     }
 
     private func beginEditing() -> Bool {
-        guard showingControls, !scroll.isHidden, onStartEditing?() == true else { return false }
+        guard showingControls, provisionalText == nil, !scroll.isHidden, onStartEditing?() == true else { return false }
         panel.editing = true
         if currentText.isEmpty { preview.string = "" }
         preview.isEditable = true
@@ -348,6 +350,13 @@ final class VoiceHUD: NSObject, ThemeObserver {
         if preview.string != draft.text { preview.string = draft.text }
         preview.setSelectedRange(draft.selection)
         resizeEditor()
+    }
+
+    /// 先頭の仮表示は編集や貼り付けに使う本文に含めない。
+    func showPreview(_ text: String) {
+        guard showingControls, !isEditing, currentText.isEmpty, mode != .hidden else { return }
+        provisionalText = text
+        update(text: "", forceLayout: true)
     }
 
     func recognize(_ text: String) {
@@ -413,8 +422,9 @@ final class VoiceHUD: NSObject, ThemeObserver {
         guard !isEditing, forceLayout || insertion != insertionIndex || text != currentText else { return }
         insertionIndex = insertion
         currentText = text
+        if !text.isEmpty { provisionalText = nil }
         guard showTranscript() else { return }
-        let value = text.isEmpty ? placeholder : text
+        let value = text.isEmpty ? (provisionalText ?? placeholder) : text
         let follow = scroll.documentVisibleRect.maxY >= preview.bounds.height - 3 || mode != .full
         let oldOrigin = scroll.contentView.bounds.origin
         if mode == .full {
@@ -511,6 +521,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
         wave.reset()
         panel.orderOut(nil)
         currentText = ""
+        provisionalText = nil
         preview.string = ""
     }
     func showFailure(_ message: String, offerDefault: Bool) {

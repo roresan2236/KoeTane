@@ -56,7 +56,39 @@ struct HaasTests {
     }
 
     @MainActor
+    static func checkPreview(_ chunks: [AVAudioPCMBuffer], replacing replacement: [AVAudioPCMBuffer]) async {
+        let initial = UUID(), second = UUID()
+        let (events, output) = AsyncStream<UUID>.makeStream()
+        var preview = ""
+        var final = ""
+        let recording = engine.record(vocabulary: [], phrase: initial, preview: { id, text in
+            precondition(id == initial && preview.isEmpty && !text.isEmpty)
+            preview = text
+            output.yield(id)
+        }) { update in
+            switch update {
+            case .failed: fatalError("Haas inference failed")
+            case let .transcript(id, text, done):
+                if id == initial { precondition(!preview.isEmpty && !done) }
+                if done {
+                    precondition(id == second)
+                    final = text
+                    output.finish()
+                }
+            }
+        }
+        chunks.forEach(recording.append)
+        for await _ in events {
+            recording.reset(phrase: second)
+            replacement.forEach(recording.append)
+            recording.finish()
+        }
+        precondition(final.contains("図書館") && !final.contains("公園"))
+    }
+
+    @MainActor
     static func main() async throws {
+        HaasWorker.runIfNeeded()
         guard #available(macOS 15, *) else {
             precondition(!HaasEngine.isInstalled && VoiceModel.defaultJapanese == .appleJapanese)
             return
@@ -78,6 +110,7 @@ struct HaasTests {
         cancelled.cancel()
         let text = await run(one + [blank] + two, vocabulary: ["図書館", "公園"])
         precondition(text.contains("公園") && text.contains("図書館"))
+        await checkPreview(one, replacing: two)
         let redo = await run(two, replacing: one)
         precondition(redo.contains("図書館") && !redo.contains("公園"))
         let draft = DictationDraft(text: "前文。旧文。後文。", selection: NSRange(location: 3, length: 3))
@@ -93,7 +126,7 @@ struct HaasTests {
         precondition(restarted.contains("図書館"))
         engine.unload()
         precondition(engine.status == .idle)
-        print("Haas silence, cancel/restart, format change, editing, long speech and idle release OK")
+        print("Haas silence, cancel/restart, preview, format change, editing, long speech and idle release OK")
     }
 }
 #endif

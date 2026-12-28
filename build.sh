@@ -39,12 +39,12 @@ cp "$sdk/LICENSE" "$resources/HaasCoreML-LICENSE.txt"
 cp "$sdk/PrivacyInfo.xcprivacy" "$resources/"
 cp Resources/Haas-NOTICE.txt "$resources/"
 while read -r digest file; do
-  [[ "$file" == Haas-ja-v1.5-fp16/* && "$file" != *..* && -f "build/haas-model/$file" ]]
+  [[ "$file" == Haas-ja-v1.5-int8/* && "$file" != *..* && -f "build/haas-model/$file" ]]
   mkdir -p "$resources/${file:h}"
   cp -X "build/haas-model/$file" "$resources/$file"
   chmod 644 "$resources/$file"
-done < Scripts/haas-fp16.sha256
-(cd "$resources" && shasum -a 256 -c -) < Scripts/haas-fp16.sha256
+done < Scripts/haas-int8.sha256
+(cd "$resources" && shasum -a 256 -c -) < Scripts/haas-int8.sha256
 swiftc -target arm64-apple-macos14.0 -O -whole-module-optimization -module-name KoeTane "${flags[@]}" Sources/*.swift -o "$app/Contents/MacOS/KoeTane"
 if [[ ${1:-} == --distribution ]]; then
   embedded="$app/Contents/Frameworks/Sparkle.framework"
