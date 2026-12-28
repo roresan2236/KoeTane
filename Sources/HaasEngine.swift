@@ -1,6 +1,8 @@
 #if KOETANE_HAAS
 import AVFoundation
+import CoreML
 import HaasCoreML
+import os
 
 /// モデルの準備と録音開始はメインスレッドから行い、ロードと推論だけを外に出す。
 final class HaasEngine {
@@ -16,6 +18,7 @@ final class HaasEngine {
     }
     static let directory = (Bundle.main.resourceURL ?? Bundle.main.bundleURL)
         .appendingPathComponent("Haas-ja-v1.5-fp16", isDirectory: true)
+        .resolvingSymlinksInPath()
     static let isInstalled: Bool = {
         guard #available(macOS 15, *) else { return false }
         return ["config.json", "decoder.bin", "mel_filterbank.f32", "mel_window.f32", "vocab.json",
@@ -27,7 +30,9 @@ final class HaasEngine {
     }()
 
     private var loader: Task<HaasTranscriber, Error>?
+    private var loadingFinished: Task<Void, Never>?
     private var lastRecording: Task<Void, Never>?
+    private static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
 
     private var idleRelease: Task<Void, Never>?
     private var idleTimeout: Duration
@@ -49,7 +54,9 @@ final class HaasEngine {
         guard model == .haasJapanese else { unload(); return }
         let changed = idleTimeout != mode.idleTimeout
         idleTimeout = mode.idleTimeout
-        if mode == .high && !underPressure && loader == nil {
+        // 初回の Core ML コンパイルだけは録音操作を待たずに始める。
+        let firstLoad = Self.build != UserDefaults.standard.string(forKey: "haasPreparedBuild")
+        if (firstLoad || mode == .high) && !underPressure && loader == nil {
             prepareForRecording()
         } else if changed && loader != nil {
             scheduleRelease()
@@ -72,8 +79,10 @@ final class HaasEngine {
 
     private func scheduleRelease(preparing: Bool = false) {
         idleRelease?.cancel()
-        idleRelease = Task { @MainActor [weak self, lastRecording, idleTimeout] in
+        idleRelease = Task { @MainActor [weak self, lastRecording, loadingFinished, idleTimeout] in
+            await loadingFinished?.value
             await lastRecording?.value
+            guard !Task.isCancelled else { return }
             if preparing || self?.underPressure == false {
                 do { try await Task.sleep(for: idleTimeout) }
                 catch { return }
@@ -83,20 +92,32 @@ final class HaasEngine {
         }
     }
 
+    private static func prepareModel(using units: MLComputeUnits) async throws -> HaasTranscriber {
+        let model = try await HaasTranscriber.load(directory: directory, computeUnits: units)
+        try await model.prepare(streaming: true, chunk: streamWindow.chunk, right: streamWindow.right)
+        return model
+    }
+
     private func load() -> Task<HaasTranscriber, Error> {
         if let loader { return loader }
-        let task = Task.detached(priority: .userInitiated) {
-            let model = try await HaasTranscriber.load(directory: Self.directory, computeUnits: .cpuAndGPU)
-            try await model.prepare(streaming: true, chunk: Self.streamWindow.chunk, right: Self.streamWindow.right)
-            return model
+        let task = Task.detached(priority: .userInitiated) { [loadingFinished] in
+            // モデルを選び直しても同じファイルを同時にコンパイルしない。
+            await loadingFinished?.value
+            do {
+                return try await Self.prepareModel(using: .cpuAndNeuralEngine)
+            } catch {
+                return try await Self.prepareModel(using: .cpuAndGPU)
+            }
         }
         loader = task
         status = .loading
-        Task { @MainActor [weak self] in
+        loadingFinished = Task { @MainActor [weak self] in
             let result = await task.result
             guard let self, self.loader == task else { return }
             switch result {
-            case .success: self.status = .ready
+            case .success:
+                if let build = Self.build { UserDefaults.standard.set(build, forKey: "haasPreparedBuild") }
+                self.status = .ready
             case .failure:
                 self.loader = nil
                 self.status = .unavailable
@@ -136,20 +157,22 @@ final class HaasRecording {
     private enum Failure: Error { case invalidAudio, overrun }
     private typealias Input = AsyncThrowingStream<Event, Error>
     private let input: Input.Continuation
+    private let latestPhrase: OSAllocatedUnfairLock<UUID>
     fileprivate let worker: Task<Void, Never>
 
     fileprivate init(loader: Task<HaasTranscriber, Error>, after previous: Task<Void, Never>?,
                      vocabulary: [String], phrase: UUID, notify: @escaping (Update) -> Void) {
         let (stream, input) = Input.makeStream(bufferingPolicy: .bufferingOldest(1536))
         self.input = input
-        worker = Task.detached(priority: .userInitiated) {
+        latestPhrase = OSAllocatedUnfairLock(initialState: phrase)
+        worker = Task.detached(priority: .userInitiated) { [latestPhrase] in
             await previous?.value
             do {
                 try Task.checkCancellation()
                 let model = try await loader.value
                 try Task.checkCancellation()
                 try await Self.recognize(stream, with: model, vocabulary: vocabulary, phrase: phrase,
-                                         notify: notify)
+                                         latestPhrase: latestPhrase, notify: notify)
             } catch {
                 if !Task.isCancelled { await MainActor.run { notify(.failed) } }
             }
@@ -171,7 +194,10 @@ final class HaasRecording {
         send(.audio(copy))
     }
 
-    func reset(phrase: UUID) { send(.reset(phrase)) }
+    func reset(phrase: UUID) {
+        latestPhrase.withLock { $0 = phrase }
+        send(.reset(phrase))
+    }
     func finish() { input.finish() }
     func cancel() {
         worker.cancel()
@@ -183,13 +209,15 @@ final class HaasRecording {
     }
 
     private static func recognize(_ stream: Input, with model: HaasTranscriber, vocabulary: [String],
-                                  phrase: UUID, notify: @escaping (Update) -> Void) async throws {
+                                  phrase: UUID, latestPhrase: OSAllocatedUnfairLock<UUID>,
+                                  notify: @escaping (Update) -> Void) async throws {
         let words = Array(Set(vocabulary.prefix(100))).sorted()
         let boost = model.supportsVocabulary && !words.isEmpty ? try? Vocabulary(words) : nil
         let window = HaasEngine.streamWindow
         func open(_ vocabulary: Vocabulary?) throws -> LiveSession {
+            // 640ms の認識窓が揃う最初の判定点（100ms 刻み）から推論を開始する。
             try LiveSession(transcriber: model, method: .stream, chunk: window.chunk, right: window.right,
-                            vocabulary: vocabulary)
+                            vocabulary: vocabulary, phrases: PhraseConfig(minAudioSeconds: 0.7))
         }
         func makeSession() throws -> LiveSession {
             if let boost, let live = try? open(boost) { return live }
@@ -203,11 +231,14 @@ final class HaasRecording {
             try Task.checkCancellation()
             switch event {
             case let .reset(id):
+                guard latestPhrase.withLock({ $0 }) == id else { continue }
                 current = id
                 live = try makeSession()
                 converter = nil
                 displayed = ""
             case let .audio(buffer):
+                // 録り直し前にキューに残った区間は、変換も推論もせずに読み飛ばす。
+                guard latestPhrase.withLock({ $0 }) == current else { continue }
                 if converter?.inputFormat != buffer.format {
                     // マイクを切り替えても認識中の文章は残す。
                     if let converter { try live.push(converter.convert(nil)) }
@@ -216,6 +247,7 @@ final class HaasRecording {
                 if let converter { try live.push(converter.convert(buffer)) }
                 while try await live.step() {
                     try Task.checkCancellation()
+                    guard latestPhrase.withLock({ $0 }) == current else { break }
                     let text = live.text
                     guard text != displayed else { continue }
                     displayed = text
@@ -235,6 +267,7 @@ final class HaasRecording {
 /// 変換器をタップごとに作り直すとサンプル境界で音が欠ける。終端で残りも読み出す。
 private final class HaasAudioConverter {
     private let converter: AVAudioConverter
+    private var scratch: AVAudioPCMBuffer?
     var inputFormat: AVAudioFormat { converter.inputFormat }
     private enum Failure: Error { case conversion }
 
@@ -248,10 +281,13 @@ private final class HaasAudioConverter {
     func convert(_ buffer: AVAudioPCMBuffer?) throws -> [Float] {
         let length = Double(buffer?.frameLength ?? 0) * 16_000 / inputFormat.sampleRate
         let capacity = AVAudioFrameCount(ceil(length)) + 256
-        guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity)
-        else { throw Failure.conversion }
+        if (scratch?.frameCapacity ?? 0) < capacity {
+            scratch = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity)
+        }
+        guard let output = scratch else { throw Failure.conversion }
         var next = buffer
         var samples: [Float] = []
+        samples.reserveCapacity(Int(capacity))
         repeat {
             var error: NSError?
             let status = converter.convert(to: output, error: &error) { _, state in

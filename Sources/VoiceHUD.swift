@@ -41,6 +41,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
     private var barItems = Set(RecordingBarItem.allCases)
     private var visibleFrame = NSRect(x: 0, y: 0, width: 960, height: 680)
     private var showingControls = false
+    private var usesAppleSpeech = true
     private var inlineText = false
     var onSettings: (() -> Void)?
     private let status = NSTextField(labelWithString: "")
@@ -130,6 +131,10 @@ final class VoiceHUD: NSObject, ThemeObserver {
         defaultInput.action = #selector(useDefaultInput)
         root.addSubview(processing)
         status.lineBreakMode = .byTruncatingTail
+        #if KOETANE_HAAS
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshPlaceholder),
+                                               name: HaasEngine.statusChanged, object: nil)
+        #endif
         Style.observe(self)
     }
 
@@ -139,7 +144,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
         panel.contentView?.layer?.borderColor = Style.border.cgColor
         transcriptBackground.layer?.backgroundColor = Style.accent.blended(withFraction: 0.68, of: .black)?.cgColor
         transcriptBackground.isHidden = !Style.theme.palette.light || scroll.isHidden
-        for view in [wave, cancel, speaker, microphone, aiPicker, settings] {
+        wave.refreshColor()
+        for view in [cancel, speaker, microphone, aiPicker, settings] {
             view.needsDisplay = true
         }
     }
@@ -190,6 +196,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
             view.isHidden = !showingControls || layout.frames[item] == nil
             if let frame = layout.frames[item] { view.frame = frame }
         }
+        if wave.isHidden { wave.reset() }
         let width = layout.width
         micIcon.isHidden = showingControls && !barItems.isEmpty
         status.isHidden = showingControls || width < 230 || inlineText || (currentText.isEmpty && mode != .hidden)
@@ -252,7 +259,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
         updateAIHint()
     }
 
-    func showRecording(microphoneUID: String) {
+    func showRecording(microphoneUID: String, usesAppleSpeech: Bool) {
+        self.usesAppleSpeech = usesAppleSpeech
         showingControls = true
         micIcon.isEnabled = true
         micIcon.toolTip = L("録音を停止", "Stop recording")
@@ -382,7 +390,23 @@ final class VoiceHUD: NSObject, ThemeObserver {
         } else if currentText.isEmpty {
             preview.string = ""
         }
+        wave.reset()
         processing.show(choice, width: panel.frame.width, inline: inlineText)
+    }
+
+    @objc private func refreshPlaceholder() {
+        guard showingControls, !usesAppleSpeech, currentText.isEmpty, panel.isVisible else { return }
+        update(text: "", forceLayout: true)
+    }
+
+    private var placeholder: String {
+        if !showingControls { return L("マイクの準備中…", "Preparing microphone…") }
+        #if KOETANE_HAAS
+        if !usesAppleSpeech && HaasEngine.shared.status == .loading {
+            return L("録音中 · Haasを準備しています…", "Recording · Preparing Haas…")
+        }
+        #endif
+        return L("話してください…", "Start speaking…")
     }
 
     func update(text: String, keepingHeight: Bool = false, insertion: Int? = nil, forceLayout: Bool = false) {
@@ -390,7 +414,6 @@ final class VoiceHUD: NSObject, ThemeObserver {
         insertionIndex = insertion
         currentText = text
         guard showTranscript() else { return }
-        let placeholder = showingControls ? L("話してください…", "Start speaking…") : L("マイクの準備中…", "Preparing microphone…")
         let value = text.isEmpty ? placeholder : text
         let follow = scroll.documentVisibleRect.maxY >= preview.bounds.height - 3 || mode != .full
         let oldOrigin = scroll.contentView.bounds.origin
@@ -468,8 +491,8 @@ final class VoiceHUD: NSObject, ThemeObserver {
 
     @objc private func openSettings() { onSettings?() }
 
-    func update(level: Float, duration: TimeInterval) {
-        if !wave.isHidden { wave.push(level) }
+    func update(level: Float, duration: TimeInterval, interval: TimeInterval) {
+        if !wave.isHidden { wave.push(level, interval: interval) }
         let seconds = Int(duration)
         guard !elapsed.isHidden, lastSecond != seconds else { return }
         lastSecond = seconds
@@ -485,6 +508,7 @@ final class VoiceHUD: NSObject, ThemeObserver {
     func hide() {
         if isEditing { closeEditor() }
         processing.stop()
+        wave.reset()
         panel.orderOut(nil)
         currentText = ""
         preview.string = ""
@@ -518,27 +542,90 @@ final class VoiceHUD: NSObject, ThemeObserver {
     }
 }
 
+/// 中央が現在の音量。左右に向かって過去の音量を並べる。
 private final class VoiceWaveform: NSView {
-    private var samples = [Float](repeating: 0, count: 23)
-    func push(_ value: Float) {
-        samples.removeFirst()
-        samples.append(value)
-        needsDisplay = true
+    private let tint = CAGradientLayer()
+    private let strokes = CAShapeLayer()
+    private var levels = [CGFloat](repeating: 0, count: 8)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        strokes.lineCap = .round
+        strokes.strokeColor = NSColor.black.cgColor
+        strokes.fillColor = nil
+        tint.mask = strokes
+        tint.startPoint = CGPoint(x: 0, y: 0.5)
+        tint.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.addSublayer(tint)
     }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func refreshColor() {
+        let color = Style.accent
+        let edge = color.withAlphaComponent(0.35).cgColor
+        tint.colors = [edge, color.cgColor, color.cgColor, edge]
+    }
+
+    override func layout() {
+        super.layout()
+        guard tint.frame != bounds else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.frame = bounds
+        strokes.frame = tint.bounds
+        strokes.lineWidth = min(2.6, bounds.width / 45)
+        strokes.removeAllAnimations()
+        strokes.path = waveformPath()
+        CATransaction.commit()
+    }
+
     func reset() {
-        samples = [Float](repeating: 0, count: samples.count)
-        needsDisplay = true
+        strokes.removeAllAnimations()
+        levels = Array(repeating: 0, count: levels.count)
+        strokes.path = waveformPath()
     }
-    override func draw(_ dirtyRect: NSRect) {
-        let spacing = bounds.width / CGFloat(samples.count)
-        let path = NSBezierPath()
-        for (index, sample) in samples.enumerated() {
-            let height = 3 + CGFloat(sample) * (bounds.height - 3)
-            let rect = NSRect(x: CGFloat(index) * spacing + 1, y: (bounds.height - height) / 2,
-                              width: max(1, spacing - 2), height: height)
-            path.appendRoundedRect(rect, xRadius: 1.5, yRadius: 1.5)
+
+    func push(_ value: Float, interval: TimeInterval) {
+        let level = CGFloat(value)
+        guard !levels.allSatisfy({ $0 == level }) else { return }
+        levels.removeLast()
+        levels.insert(level, at: 0)
+        let path = waveformPath()
+        // 音量を読む間隔のまま、描画の中間フレームは Core Animation に任せる。
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // 棒の長さをアニメーションさせず、前後の波形を短く重ねる。
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = min(0.1, interval * 0.85)
+            strokes.add(fade, forKey: "transition")
+        } else {
+            let motion = CABasicAnimation(keyPath: "path")
+            motion.fromValue = strokes.presentation()?.path ?? strokes.path
+            motion.toValue = path
+            motion.duration = interval * 1.2
+            motion.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            strokes.add(motion, forKey: "level")
         }
-        Style.accent.setFill()
-        path.fill()
+        strokes.path = path
+    }
+
+    private func waveformPath() -> CGPath {
+        let path = CGMutablePath()
+        let radius = (levels.count - 1) * 2
+        let spacing = bounds.width / CGFloat(2 * radius + 1)
+        let amplitude = max(0, (bounds.height - strokes.lineWidth) / 2)
+        for index in -radius...radius {
+            let distance = abs(index)
+            let sample = distance / 2
+            let level = (levels[sample] + levels[(distance + 1) / 2]) / 2
+            let taper = 1 - 0.82 * pow(CGFloat(distance) / CGFloat(radius), 2)
+            let halfHeight = max(0.05, amplitude * level * taper)
+            let x = bounds.midX + CGFloat(index) * spacing
+            path.move(to: CGPoint(x: x, y: bounds.midY - halfHeight))
+            path.addLine(to: CGPoint(x: x, y: bounds.midY + halfHeight))
+        }
+        return path
     }
 }

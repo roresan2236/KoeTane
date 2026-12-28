@@ -1,14 +1,14 @@
-[![KoeTane — 声を、作品のタネに。Mac版をダウンロード](docs/banner.png)](https://github.com/roresan2236/KoeTane/releases/download/v0.7.0/KoeTane-0.7.0-arm64.dmg)
+[![KoeTane — 声を、作品のタネに。Mac版をダウンロード](docs/banner.png)](https://github.com/roresan2236/KoeTane/releases/download/v0.8.0/KoeTane-0.8.0-arm64.dmg)
 
 KoeTane（こえたね）は、Mac で話した言葉をカーソル位置に入力する無料アプリです。
 音声認識は Mac 内で完結し、広告やアカウント登録はありません。
 任意の [AI 文章補正](docs/guide.md#ai-で文章を整える任意)には外部サービスの契約が必要です。
 
-**[Mac 版をダウンロード](https://github.com/roresan2236/KoeTane/releases/download/v0.7.0/KoeTane-0.7.0-arm64.dmg)**　·　[使い方と権限](docs/guide.md)　·　[MIT ライセンス](LICENSE)
+**[Mac 版をダウンロード](https://github.com/roresan2236/KoeTane/releases/download/v0.8.0/KoeTane-0.8.0-arm64.dmg)**　·　[使い方と権限](docs/guide.md)　·　[MIT ライセンス](LICENSE)
 
 Apple Silicon 搭載 Mac、macOS 14 以降に対応。
 日本語モデル Haas を同梱し、macOS 15 以降なら初回からオフラインで使えます。
-ダウンロードは約 1.06 GB、インストール後は約 1.35 GB です。
+ダウンロードは約 1.01 GB、インストール後は約 1.30 GB です。
 配布版は Apple 未公証です。
 
 ## 使い方

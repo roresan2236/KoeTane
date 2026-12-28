@@ -42,21 +42,30 @@ final class DictationTextView: CodeEditorTextView, NSTextStorageDelegate {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var needsPanelToBecomeKey: Bool { isEditable }
 
-    /// 全文プレビューの末尾だけが伸びたときは、既存の文字の装飾とレイアウトを保つ。
+    /// 途中結果の末尾が訂正されたときも、共通部分の装飾とレイアウトを保つ。
     func updateFullPreview(_ value: String) {
         guard !isEditable else { return }
-        // 濁点の結合などで見た目が同じでも、UTF-16 の位置が違う文字列は差し替える。
-        let next = value as NSString
-        guard let storage = textStorage, storage.length > 0, next.length >= storage.length,
-              next.compare(string, options: .literal,
-                           range: NSRange(location: 0, length: storage.length)) == .orderedSame else {
+        guard let storage = textStorage, storage.length > 0, !value.isEmpty else {
             string = value
             return
         }
-        let start = storage.length
-        if next.length > start {
-            storage.replaceCharacters(in: NSRange(location: start, length: 0), with: next.substring(from: start))
+        let next = value as NSString
+        let previous = string
+        let existing = NSRange(location: 0, length: storage.length)
+        // 追記だけなら、長い共通部分の文字列を作らずに済む。
+        if next.length > storage.length,
+           next.compare(previous, options: .literal, range: existing) == .orderedSame {
+            storage.replaceCharacters(in: NSRange(location: storage.length, length: 0),
+                                      with: next.substring(from: storage.length))
+            return
         }
+        // 濁点の結合などで見た目が同じでも、UTF-16 の並びが違う部分は差し替える。
+        var start = next.commonPrefix(with: previous, options: .literal).utf16.count
+        // 絵文字の上位サロゲートだけが一致した場合は、ペアの先頭から置き換える。
+        if start > 0, UTF16.isLeadSurrogate(next.character(at: start - 1)) { start -= 1 }
+        guard start < storage.length || start < next.length else { return }
+        let changed = NSRange(location: start, length: storage.length - start)
+        storage.replaceCharacters(in: changed, with: next.substring(from: start))
     }
 
     func transcriptHeights(lineLimit: Int?, maxHeight: CGFloat) -> (document: CGFloat, visible: CGFloat) {

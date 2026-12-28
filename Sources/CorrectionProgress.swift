@@ -73,14 +73,15 @@ final class CorrectionProgressView: NSView {
 }
 
 private final class CorrectionTrack: NSView {
-    private let highlight = CALayer()
+    private let highlight = CAGradientLayer()
 
     init() {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 2.5
         layer?.masksToBounds = true
-        highlight.cornerRadius = 2.5
+        highlight.startPoint = CGPoint(x: 0, y: 0.5)
+        highlight.endPoint = CGPoint(x: 1, y: 0.5)
         layer?.addSublayer(highlight)
         setAccessibilityElement(true)
         setAccessibilityRole(.progressIndicator)
@@ -91,20 +92,21 @@ private final class CorrectionTrack: NSView {
     func start() {
         stop()
         let width = bounds.width
-        let length = max(12, width * 0.3)
+        let length = width * 0.8
+        let accent = Style.accent
+        let fade = accent.withAlphaComponent(0).cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.backgroundColor = Style.accent.withAlphaComponent(0.16).cgColor
-        highlight.backgroundColor = Style.accent.cgColor
-        highlight.frame = NSRect(x: 0, y: 0, width: length, height: bounds.height)
+        layer?.backgroundColor = accent.withAlphaComponent(0.20).cgColor
+        highlight.colors = [fade, accent.cgColor, fade]
+        highlight.frame = NSRect(x: (width - length) / 2, y: 0, width: length, height: bounds.height)
         CATransaction.commit()
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let movement = CABasicAnimation(keyPath: "position.x")
-        movement.fromValue = length / 2
-        movement.toValue = width - length / 2
-        movement.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        movement.duration = 1.05
-        movement.autoreverses = true
+        movement.fromValue = -length / 2
+        movement.toValue = width + length / 2
+        movement.timingFunction = CAMediaTimingFunction(name: .linear)
+        movement.duration = 1.55
         movement.repeatCount = .infinity
         highlight.add(movement, forKey: "progress")
     }

@@ -131,6 +131,7 @@ private final class VoiceAudioSink {
     private var receive: ((AVAudioPCMBuffer) -> Void)?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var power: Float = 0
+    private var peak: Float?
 
     init(receive: ((AVAudioPCMBuffer) -> Void)? = nil) { self.receive = receive }
 
@@ -149,8 +150,18 @@ private final class VoiceAudioSink {
             var rms: Float = 0
             vDSP_rmsqv(samples, vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
             power = min(1, max(0, (20 * log10f(max(rms, 0.00001)) + 55) / 55))
+            peak = max(peak ?? 0, power)
         }
     }
+    // 描画の間に入った短い発声を拾う。Apple の発話区切りは直近の音量で判定する。
+    func meterLevel() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = peak ?? power
+        peak = nil
+        return value
+    }
+
     func level() -> Float { lock.lock(); defer { lock.unlock() }; return power }
     func finish() {
         lock.lock()
@@ -257,7 +268,7 @@ final class SpeechCapture {
     private var configurationObserver: NSObjectProtocol?
     private var vocabulary: [String] = []
 
-    var level: Float { sink.level() }
+    func meterLevel() -> Float { sink.meterLevel() }
     static func authorize(model: VoiceModel, _ completion: @escaping (String?) -> Void) {
         if !model.usesAppleSpeech || SFSpeechRecognizer.authorizationStatus() == .authorized {
             authorizeMicrophone(completion)
@@ -453,7 +464,7 @@ final class SpeechCapture {
         let token = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.active, !self.finishing, self.generation == token else { return }
-            if self.level > 0.22 && retries > 0 {
+            if self.sink.level() > 0.22 && retries > 0 {
                 self.scheduleRollover(after: 1, retries: retries - 1)
                 return
             }

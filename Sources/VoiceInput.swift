@@ -381,14 +381,15 @@ final class VoiceInput: NSObject {
         let waveform = items.contains(.wave)
         guard waveform || items.contains(.elapsed) else { return }
         let interval = waveform ? store.settings.performance.meterInterval : 1.0
-        let meter = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let meter = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let capture = self.capture else { return }
                 let duration = self.recordedDuration + Date().timeIntervalSince(self.startedAt)
-                self.hud.update(level: waveform ? capture.level : 0, duration: duration)
+                self.hud.update(level: waveform ? capture.meterLevel() : 0, duration: duration, interval: interval)
             }
         }
         meter.tolerance = interval * 0.1
+        RunLoop.main.add(meter, forMode: .common)
         timer = meter
         meter.fire()
     }
@@ -421,7 +422,7 @@ final class VoiceInput: NSObject {
 
     private func refreshRecordingControls() {
         guard state == .recording else { return }
-        hud.showRecording(microphoneUID: recordingSettings.microphoneUID)
+        hud.showRecording(microphoneUID: recordingSettings.microphoneUID, usesAppleSpeech: recordingModel.usesAppleSpeech)
         refreshSpeaker()
     }
 

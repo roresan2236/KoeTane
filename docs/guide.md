@@ -10,7 +10,7 @@ macOS 15 以降では、日本語の音声認識に [Haas-ja-v1.5](https://huggi
 macOS 14 や日本語以外の音声入力には、Apple のオンデバイス音声認識を使います。
 選べる言語は Mac によって異なります。
 
-1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.7.0-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/roresan2236/KoeTane/releases) から `KoeTane-0.8.0-arm64.dmg` をダウンロードします。
 2. DMG を開き、`KoeTane.app` を `アプリケーション` にドラッグして起動します。
 3. 初回起動時に表示言語、認識モデル、録音・キャンセル・履歴のショートカット、履歴保存の有無を選んで `使い始める` を押します。
 4. 初めて録音するときに `マイク` を許可します。
@@ -26,10 +26,10 @@ macOS が起動を制限する場合があります。
 <details>
 <summary>ダウンロードしたファイルの整合性を確認する</summary>
 
-同じリリースの `KoeTane-0.7.0-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
+同じリリースの `KoeTane-0.8.0-arm64.dmg.sha256` を DMG と同じフォルダに保存し、そこで実行します。
 
 ```sh
-shasum -a 256 -c KoeTane-0.7.0-arm64.dmg.sha256
+shasum -a 256 -c KoeTane-0.8.0-arm64.dmg.sha256
 ```
 
 `OK` と表示されれば、ファイルの内容が配布元のチェックサムと一致しています。
@@ -73,7 +73,10 @@ shasum -a 256 -c KoeTane-0.7.0-arm64.dmg.sha256
 「リアルタイム認識」でモードごとの選択を変更できます。
 軽量に切り替えたときにHaasからAppleに変わった場合は、軽量を解除すると元のモデルに戻ります。
 録音中に認識モデルを変えると、次の録音から反映されます。
-Haasの読み込み中もマイクの準備が終われば話し始められますが、文字が出るまでに時間がかかることがあります。
+HaasはAppleシリコンのNeural Engineを優先して使います。
+インストールや更新の後、初めてHaasを使うときは、どのモードでもバックグラウンドでモデルの準備を始めます。
+録音バーに「録音中 · Haasを準備しています…」と出ている間も話せます。
+準備が終わると、録音した音声の先頭から認識します。
 Macの空きメモリが少ないときは、認識中の処理が終わり次第、Haasを解放します。
 
 表示言語を変更しても認識言語は変わりません。
@@ -103,6 +106,8 @@ AI 補正中は録音バーに文章と選択したモデル名、進捗バー�
 `設定` → `録音中` → `録音バーのカスタマイズ…` を開きます。
 表示行数を `全文`、`3行`、`1行`、`非表示` から選び、表示するボタンや波形、経過時間を指定して `保存` を押します。
 録音バーの幅は表示する項目に合わせて変わります。
+「音声の波形」を表示すると、現在の音量が中央に現れ、過去の音量が左右に広がります。
+macOSで「視差効果を減らす」をオンにすると、波形は短いフェードで切り替わり、AI補正の進捗バーは静止します。
 
 - `マイクのみ` で小さなアイコンだけを表示します。
   クリックで録音を停止できます。
@@ -217,7 +222,7 @@ zsh build.sh
 open build/KoeTane.app
 ```
 
-初回ビルドで GitHub から [HaasCoreML](https://github.com/third-intelligence/Haas-ASR/tree/main/ondevice/coreml)、Hugging Face から日本語モデル（約 1.35 GB）を取得して検証します。
+初回ビルドで GitHub から [HaasCoreML](https://github.com/third-intelligence/Haas-ASR/tree/main/ondevice/coreml)、Hugging Face から日本語モデル（約 1.30 GB）を取得して検証します。
 どちらも Apache License 2.0 で提供され、アプリ内にライセンスを同梱します。
 基本テストは `zsh Scripts/test.sh`、合成音声を使う認識テストは `zsh Scripts/test-haas.sh` で実行できます。
 自分でビルドしたアプリには配布版への自動更新は含まれません。

@@ -22,7 +22,7 @@ while read -r digest file; do
     result=$(/usr/bin/shasum -a 256 < "$dst")
     [[ ${result%% *} == "$digest" ]] || { print -u2 "SHA256 mismatch: $file"; exit 1; }
 done < "$list"
-[[ $(/usr/bin/find "$stage/$folder" -type f | /usr/bin/wc -l) -eq 12 ]]
+[[ $(/usr/bin/find "$stage/$folder" -type f | /usr/bin/wc -l) -eq 9 ]]
 [[ ! -e "$folder" && ! -L "$folder" ]]
 /bin/mv "$stage/$folder" "$folder"
 /bin/rmdir "$stage"

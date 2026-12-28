@@ -46,6 +46,8 @@ struct HaasTests {
             }
             if !previous.isEmpty {
                 previous.forEach(recording.append)
+                recording.reset(phrase: UUID())
+                previous.forEach(recording.append)
                 recording.reset(phrase: current)
             }
             chunks.forEach(recording.append)
