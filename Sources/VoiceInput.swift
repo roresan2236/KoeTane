@@ -320,7 +320,7 @@ final class VoiceInput: NSObject {
         hud.setStatus(L("マイクの準備中", "Preparing microphone…"))
         updateState()
         #if KOETANE_HAAS
-        if recordingModel == .haasJapanese { HaasEngine.shared.prepareForRecording() }
+        if !recordingModel.usesAppleSpeech { HaasEngine.shared.prepareForRecording(model: recordingModel) }
         #endif
         SpeechCapture.authorize(model: recordingModel) { [weak self] error in
             guard let self, self.state == .authorizing, self.sessionID == id else { return }
@@ -384,6 +384,7 @@ final class VoiceInput: NSObject {
         timer?.invalidate()
         timer = nil
         let waveform = items.contains(.wave)
+        capture?.showsWaveform = waveform
         guard waveform || items.contains(.elapsed) else { return }
         let interval = waveform ? store.settings.performance.meterInterval : 1.0
         let meter = Timer(timeInterval: interval, repeats: true) { [weak self] _ in

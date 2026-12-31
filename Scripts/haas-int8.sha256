@@ -7,3 +7,6 @@ eb5cf9eb93b8038062ebc849b14ec85098abe1c915bc22262be8ad336bcf563a  Haas-ja-v1.5-i
 6a66c2c694505b41b8987c4885a618e1a32612b43a4935a208a3c9c956b22d02  Haas-ja-v1.5-int8/mel_window.f32
 22737bb36eca13f11ef4b123a3c15fe663ce24e397ae503cb0600ccbc7044013  Haas-ja-v1.5-int8/config.json
 1c975d88700f7a8e5c8da44ff991174a18965684f75346c3c2a593cc8b8aa7b6  Haas-ja-v1.5-int8/encoder.mlpackage/Manifest.json
+e12a9e4523e04c3a3337687d06adcb8d2dc7f35f783b4f9b404a5b98c96896a0  Haas-ja-v1.5-jojonki-int8/encoder_weights.bin
+139f3e70d413c17cc99a3b0c088ba4cb3c14f0c18a03145a770a27677938db97  Haas-ja-v1.5-jojonki-int8/encoder_stream_fast.onnx
+470a5fb9cd9f19ef2db3b8da86c18dadc4731ee0167ab66d132a05f30991ecd1  Haas-ja-v1.5-jojonki-int8/NOTICE

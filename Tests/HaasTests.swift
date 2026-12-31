@@ -27,11 +27,11 @@ struct HaasTests {
 
     @MainActor
     static func run(_ chunks: [AVAudioPCMBuffer], replacing previous: [AVAudioPCMBuffer] = [],
-                    vocabulary: [String] = []) async -> String {
+                    vocabulary: [String] = [], model: VoiceModel = .haasJapanese) async -> String {
         let current = UUID()
         var partials = 0
         return await withCheckedContinuation { result in
-            let recording = engine.record(vocabulary: vocabulary,
+            let recording = engine.record(model: model, vocabulary: vocabulary,
                                           phrase: previous.isEmpty ? current : UUID()) { update in
                 switch update {
                 case .failed: fatalError("Haas inference failed")
@@ -98,6 +98,10 @@ struct HaasTests {
         precondition(VoiceModel.initialModels.prefix(2) == [.haasJapanese, .appleJapanese])
         precondition(VoiceModel.availableLiveModels.contains(.haasJapanese))
         precondition(!VoiceModel.haasJapanese.usesAppleSpeech)
+        precondition(VoiceModel.availableLiveModels.contains(.haasWhisper))
+        precondition(!VoiceModel.haasWhisper.usesAppleSpeech)
+        precondition(VoiceModel.haasWhisper.title != VoiceModel.haasJapanese.title)
+        precondition(VoiceModel.historyTitle(VoiceModel.haasWhisper.rawValue) == VoiceModel.haasWhisper.title)
         let one = try audio(CommandLine.arguments[1])
         let two = try audio(CommandLine.arguments[2])
         let blank = silence(one[0].format)
@@ -126,6 +130,21 @@ struct HaasTests {
         precondition(restarted.contains("図書館"))
         engine.unload()
         precondition(engine.status == .idle)
+        let quiet = try audio(CommandLine.arguments[2])
+        for buffer in quiet {
+            for channel in 0..<Int(buffer.format.channelCount) {
+                for sample in 0..<Int(buffer.frameLength) {
+                    buffer.floatChannelData![channel][sample] *= 0.015
+                }
+            }
+        }
+        let quietText = await run([silence(quiet[0].format)] + quiet, vocabulary: ["図書館"], model: .haasWhisper)
+        precondition(quietText.contains("図書館"))
+        let silentWhisper = await run([blank], model: .haasWhisper)
+        precondition(silentWhisper.isEmpty)
+        let original = await run(one)
+        precondition(original.contains("公園"))
+        engine.unload()
         print("Haas silence, cancel/restart, preview, format change, editing, long speech and idle release OK")
     }
 }

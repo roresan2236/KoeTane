@@ -19,13 +19,13 @@ final class HaasWorker {
         case audio(Data, final: Bool)
     }
 
-    private init() throws {
+    private init(model: VoiceModel) throws {
         guard let executable = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
         let (parent, child) = try HaasChannel.pair()
         channel = parent
         process = Process()
         process.executableURL = executable
-        process.arguments = [Self.argument]
+        process.arguments = [Self.argument, model.rawValue]
         process.standardInput = child
         process.standardOutput = FileHandle.nullDevice
         defer { try? child.close() }
@@ -36,8 +36,8 @@ final class HaasWorker {
         if process.isRunning { process.terminate() }
     }
 
-    static func start() async throws -> HaasWorker {
-        let worker = try HaasWorker()
+    static func start(model: VoiceModel) async throws -> HaasWorker {
+        let worker = try HaasWorker(model: model)
         _ = try await worker.exchange(nil)
         return worker
     }
@@ -77,11 +77,13 @@ final class HaasWorker {
     }
 
     static func runIfNeeded() {
-        guard CommandLine.arguments.dropFirst().elementsEqual([argument]) else { return }
+        let args = CommandLine.arguments
+        guard args.count == 3, args[1] == argument, let model = VoiceModel(rawValue: args[2]),
+              !model.usesAppleSpeech else { return }
         Task.detached(priority: .userInitiated) {
             do {
                 let channel = try HaasChannel(handle: .standardInput)
-                let models = try await HaasModels.prepare()
+                let models = try await HaasModels.prepare(model: model)
                 let recognizer = HaasRecognizer(models: models)
                 try channel.send("")
                 while true {
@@ -101,9 +103,16 @@ final class HaasWorker {
 private final class HaasModels: @unchecked Sendable {
     private let preferred = OSAllocatedUnfairLock<HaasTranscriber?>(initialState: nil)
 
-    static func prepare() async throws -> HaasModels {
+    static func prepare(model: VoiceModel) async throws -> HaasModels {
         let models = HaasModels()
         let directory = HaasEngine.directory
+        if model == .haasWhisper {
+            let encoder = HaasEngine.whisperDirectory.appendingPathComponent("encoder_stream_fast.onnx")
+            let whisper = try await HaasTranscriber.load(directory: directory, streamingONNX: encoder)
+            try await warm(whisper)
+            models.preferred.withLock { $0 = whisper }
+            return models
+        }
         do {
             let cpu = try await HaasTranscriber.load(directory: directory, computeUnits: .cpuOnly)
             try await warm(cpu)

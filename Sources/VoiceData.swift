@@ -196,7 +196,8 @@ struct VoiceSettings: Codable {
 
     var liveModel: VoiceModel {
         #if KOETANE_HAAS
-        if model == VoiceModel.haasJapanese.rawValue && !HaasEngine.isInstalled { return .appleJapanese }
+        if let selected = VoiceModel(rawValue: model), !selected.usesAppleSpeech,
+           !HaasEngine.isInstalled(selected) { return .appleJapanese }
         #endif
         if let selected = VoiceModel(rawValue: model) { return selected }
         switch model {

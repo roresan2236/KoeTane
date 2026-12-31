@@ -8,3 +8,9 @@ https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML/tree/d94a9ea278fe0
 Swift SDK
 https://github.com/third-intelligence/Haas-ASR/tree/e8764a8b01a3db66b1260eb43b424c3a3536828a/ondevice/coreml
 KoeTane adds macOS availability checks and limits cache validation to the current model.
+
+Haas-ja-v1.5-jojonki-ONNX (INT8), Apache License 2.0
+https://huggingface.co/jojonki/Haas-ja-v1.5-jojonki-ONNX/tree/292ff005343bd18a173a7cd096f9b5c587d6e30f
+KoeTane uses the unmodified fast streaming graph and encoder weights.
+See Haas-ja-v1.5-jojonki-int8/NOTICE for the adaptation details.
+The decoder, tokenizer and frontend are shared with the Core ML model.

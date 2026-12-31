@@ -39,6 +39,7 @@ enum VoiceModel: String, CaseIterable {
     case appleJapanese = "apple-ja"
     #if KOETANE_HAAS
     case haasJapanese = "haas-ja-v1.5"
+    case haasWhisper = "haas-ja-v1.5-jojonki"
     #endif
     case appleEnglish = "apple-en"
     case appleFrench = "apple-fr"
@@ -57,7 +58,7 @@ enum VoiceModel: String, CaseIterable {
         case .appleGerman: return "de-DE"
         case .appleJapanese: return "ja-JP"
         #if KOETANE_HAAS
-        case .haasJapanese: return "ja-JP"
+        case .haasJapanese, .haasWhisper: return "ja-JP"
         #endif
         }
     }
@@ -79,13 +80,18 @@ enum VoiceModel: String, CaseIterable {
 
     var usesAppleSpeech: Bool {
         #if KOETANE_HAAS
-        return self != .haasJapanese
+        return self != .haasJapanese && self != .haasWhisper
         #else
         return true
         #endif
     }
 
-    var title: String { (usesAppleSpeech ? "Apple" : "Haas v1.5") + "  ·  " + languageName }
+    var title: String {
+        #if KOETANE_HAAS
+        if self == .haasWhisper { return L("Haas v1.5  ·  日本語（ささやき声）", "Haas v1.5  ·  Japanese (whispered)") }
+        #endif
+        return (usesAppleSpeech ? "Apple" : "Haas v1.5") + "  ·  " + languageName
+    }
 
     static func historyTitle(_ stored: String) -> String {
         if let model = VoiceModel(rawValue: stored) { return model.title }
@@ -118,7 +124,7 @@ enum VoiceModel: String, CaseIterable {
     static var availableLiveModels: [VoiceModel] {
         allCases.filter { model in
             #if KOETANE_HAAS
-            if model == .haasJapanese { return HaasEngine.isInstalled }
+            if !model.usesAppleSpeech { return HaasEngine.isInstalled(model) }
             #endif
             return SFSpeechRecognizer(locale: Locale(identifier: model.locale))?.supportsOnDeviceRecognition == true
         }
@@ -132,8 +138,15 @@ private final class VoiceAudioSink {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var power: Float = 0
     private var peak: Float?
+    private var showsWaveform = false
 
     init(receive: ((AVAudioPCMBuffer) -> Void)? = nil) { self.receive = receive }
+
+    func setWaveformVisible(_ visible: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        showsWaveform = visible
+        if !visible { peak = nil }
+    }
 
     func setRequest(_ value: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock(); defer { lock.unlock() }
@@ -146,11 +159,13 @@ private final class VoiceAudioSink {
         lock.lock(); defer { lock.unlock() }
         request?.append(buffer)
         receive?(buffer)
+        // Apple の発話区切りには波形を隠していても音量が必要。
+        guard showsWaveform || request != nil else { return }
         if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
             var rms: Float = 0
             vDSP_rmsqv(samples, vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
             power = min(1, max(0, (20 * log10f(max(rms, 0.00001)) + 55) / 55))
-            peak = max(peak ?? 0, power)
+            if showsWaveform { peak = max(peak ?? 0, power) }
         }
     }
     // 描画の間に入った短い発声を拾う。Apple の発話区切りは直近の音量で判定する。
@@ -248,6 +263,9 @@ final class SpeechCapture {
     init(input: AVAudioEngine) { engine = input }
 
     private var sink = VoiceAudioSink()
+    var showsWaveform = true {
+        didSet { sink.setWaveformVisible(showsWaveform) }
+    }
     private var recognizer: SFSpeechRecognizer?
     private var task: SFSpeechRecognitionTask?
     private var tapInstalled = false
@@ -312,12 +330,12 @@ final class SpeechCapture {
         finishing = false
         do {
             #if KOETANE_HAAS
-            if model == .haasJapanese {
-                guard HaasEngine.isInstalled else {
+            if !model.usesAppleSpeech {
+                guard HaasEngine.isInstalled(model) else {
                     throw NSError(domain: "VoiceInput", code: 5, userInfo: [NSLocalizedDescriptionKey:
                         L("Haas を利用できません。設定で Apple を選んでください。", "Haas is unavailable. Choose Apple in Settings.")])
                 }
-                startHaas()
+                startHaas(model: model)
             }
             #endif
             try startInput()
@@ -328,7 +346,7 @@ final class SpeechCapture {
     }
 
     #if KOETANE_HAAS
-    private func startHaas() {
+    private func startHaas(model: VoiceModel) {
         haasText = ""
         let preview: ((UUID, String) -> Void)? = onPreview.map { callback in
             { [weak self] phrase, text in
@@ -336,7 +354,7 @@ final class SpeechCapture {
                 callback(text)
             }
         }
-        haas = HaasEngine.shared.record(vocabulary: vocabulary, phrase: generation, preview: preview) { [weak self] update in
+        haas = HaasEngine.shared.record(model: model, vocabulary: vocabulary, phrase: generation, preview: preview) { [weak self] update in
             guard let self, self.active else { return }
             switch update {
             case let .transcript(phrase, text, final):
@@ -364,6 +382,7 @@ final class SpeechCapture {
         #if KOETANE_HAAS
         if let haas { sink = VoiceAudioSink(receive: haas.append) }
         #endif
+        sink.setWaveformVisible(showsWaveform)
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [sink] buffer, _ in sink.append(buffer) }
         tapInstalled = true
         engine.prepare()

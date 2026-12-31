@@ -15,19 +15,32 @@ final class HaasEngine {
             if status != oldValue { NotificationCenter.default.post(name: Self.statusChanged, object: nil) }
         }
     }
+    static let whisperDirectory = (Bundle.main.resourceURL ?? Bundle.main.bundleURL)
+        .appendingPathComponent("Haas-ja-v1.5-jojonki-int8", isDirectory: true)
+        .resolvingSymlinksInPath()
     static let directory = (Bundle.main.resourceURL ?? Bundle.main.bundleURL)
         .appendingPathComponent("Haas-ja-v1.5-int8", isDirectory: true)
         .resolvingSymlinksInPath()
-    static let isInstalled: Bool = {
+    static let isInstalled = isInstalled(.haasJapanese)
+
+    static func isInstalled(_ model: VoiceModel) -> Bool {
         guard #available(macOS 15, *) else { return false }
-        return ["config.json", "decoder.bin", "mel_filterbank.f32", "mel_window.f32", "vocab.json",
-                "tokenizer.json", "encoder.mlpackage/Manifest.json",
+        let shared = ["config.json", "decoder.bin", "mel_filterbank.f32", "mel_window.f32", "vocab.json",
+                "tokenizer.json"]
+        let encoder = ["encoder.mlpackage/Manifest.json",
                 "encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
-                "encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin"].allSatisfy {
+                "encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin"]
+        if model == .haasWhisper {
+            guard ["encoder_stream_fast.onnx", "encoder_weights.bin"].allSatisfy({
+                FileManager.default.isReadableFile(atPath: whisperDirectory.appendingPathComponent($0).path)
+            }) else { return false }
+        }
+        return (model == .haasWhisper ? shared : shared + encoder).allSatisfy {
             FileManager.default.isReadableFile(atPath: directory.appendingPathComponent($0).path)
         }
-    }()
+    }
 
+    private var loadedModel: VoiceModel?
     private var loader: Task<HaasWorker, Error>?
     private weak var readyWorker: HaasWorker?
     private var loadingFinished: Task<Void, Never>?
@@ -51,21 +64,22 @@ final class HaasEngine {
     }
 
     func configure(model: VoiceModel, mode: PerformanceMode) {
-        guard model == .haasJapanese else { unload(); return }
+        guard !model.usesAppleSpeech else { unload(); return }
+        if loadedModel != model { unload() }
         let changed = idleTimeout != mode.idleTimeout
         idleTimeout = mode.idleTimeout
         // 初回の Core ML コンパイルだけは録音操作を待たずに始める。
-        let firstLoad = Self.build != UserDefaults.standard.string(forKey: "haasPreparedBuild")
+        let firstLoad = model == .haasJapanese && Self.build != UserDefaults.standard.string(forKey: "haasPreparedBuild")
         if (firstLoad || mode == .high) && !underPressure && loader == nil {
-            prepareForRecording()
+            prepareForRecording(model: model)
         } else if changed && loader != nil {
             scheduleRelease()
         }
     }
 
-    func prepareForRecording() {
-        guard Self.isInstalled else { return }
-        _ = load()
+    func prepareForRecording(model: VoiceModel = .haasJapanese) {
+        guard Self.isInstalled(model) else { return }
+        _ = load(model)
         // マイクの準備中に取り消した場合にも解放する。
         scheduleRelease(preparing: true)
     }
@@ -74,6 +88,7 @@ final class HaasEngine {
         idleRelease?.cancel()
         idleRelease = nil
         loader = nil
+        loadedModel = nil
         status = .idle
     }
 
@@ -92,14 +107,16 @@ final class HaasEngine {
         }
     }
 
-    private func load() -> Task<HaasWorker, Error> {
+    private func load(_ model: VoiceModel) -> Task<HaasWorker, Error> {
+        if loadedModel != model { unload() }
         if status == .ready && readyWorker?.isRunning != true { unload() }
         if let loader { return loader }
         let task = Task.detached(priority: .userInitiated) { [loadingFinished] in
             // モデルを選び直しても同じファイルを同時にコンパイルしない。
             await loadingFinished?.value
-            return try await HaasWorker.start()
+            return try await HaasWorker.start(model: model)
         }
+        loadedModel = model
         loader = task
         status = .loading
         loadingFinished = Task { @MainActor [weak self] in
@@ -108,7 +125,7 @@ final class HaasEngine {
             switch result {
             case .success(let worker):
                 self.readyWorker = worker
-                if let build = Self.build { UserDefaults.standard.set(build, forKey: "haasPreparedBuild") }
+                if model == .haasJapanese, let build = Self.build { UserDefaults.standard.set(build, forKey: "haasPreparedBuild") }
                 self.status = .ready
             case .failure:
                 self.loader = nil
@@ -118,11 +135,11 @@ final class HaasEngine {
         return task
     }
 
-    func record(vocabulary: [String], phrase: UUID, preview: ((UUID, String) -> Void)? = nil,
+    func record(model: VoiceModel = .haasJapanese, vocabulary: [String], phrase: UUID, preview: ((UUID, String) -> Void)? = nil,
                 notify: @escaping (HaasRecording.Update) -> Void) -> HaasRecording {
         // 取消直後にも、同じモデルを複数の推論で同時に使わない。
-        let task = load()
-        let recording = HaasRecording(loader: task, after: lastRecording, vocabulary: vocabulary,
+        let task = load(model)
+        let recording = HaasRecording(whisper: model == .haasWhisper, loader: task, after: lastRecording, vocabulary: vocabulary,
                                       phrase: phrase, preview: preview) { [weak self] update in
             if case .failed = update, self?.loader == task {
                 self?.loader = nil
@@ -153,7 +170,7 @@ final class HaasRecording {
     private let finishing = OSAllocatedUnfairLock(initialState: false)
     fileprivate let worker: Task<Void, Never>
 
-    fileprivate init(loader: Task<HaasWorker, Error>, after previous: Task<Void, Never>?,
+    fileprivate init(whisper: Bool, loader: Task<HaasWorker, Error>, after previous: Task<Void, Never>?,
                      vocabulary: [String], phrase: UUID, preview: ((UUID, String) -> Void)?,
                      notify: @escaping (Update) -> Void) {
         let (stream, input) = Input.makeStream(bufferingPolicy: .bufferingOldest(1536))
@@ -162,7 +179,7 @@ final class HaasRecording {
         let (blocks, output) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(1024))
         let conversion = Task.detached(priority: .userInitiated) { [latestPhrase] in
             do {
-                try await Self.convert(stream, phrase: phrase, latestPhrase: latestPhrase, output: output)
+                try await Self.convert(stream, whisper: whisper, preview: preview != nil, phrase: phrase, latestPhrase: latestPhrase, output: output)
                 output.finish()
             } catch { output.finish(throwing: error) }
         }
@@ -265,16 +282,16 @@ final class HaasRecording {
     }
 
     /// マイクの変換と発話区切りは推論と並行して進める。変換器を触るのはこのタスクだけ。
-    private static func convert(_ input: Input, phrase: UUID, latestPhrase: OSAllocatedUnfairLock<UUID>,
+    private static func convert(_ input: Input, whisper: Bool, preview: Bool, phrase: UUID, latestPhrase: OSAllocatedUnfairLock<UUID>,
                                 output: Blocks.Continuation) async throws {
-        var phrases = try Phrases(id: phrase, output: output)
+        var phrases = try Phrases(id: phrase, output: output, whisper: whisper, preview: preview)
         var converter: HaasAudioConverter?
         for try await event in input {
             try Task.checkCancellation()
             switch event {
             case .reset(let id):
                 guard latestPhrase.withLock({ $0 }) == id else { continue }
-                phrases = try Phrases(id: id, output: output)
+                phrases = try Phrases(id: id, output: output, whisper: whisper, preview: false)
                 converter = nil
             case .audio(let buffer):
                 guard latestPhrase.withLock({ $0 }) == phrases.id else { continue }
@@ -302,12 +319,13 @@ final class HaasRecording {
         private var nextWindow = firstWindow
         private var pending = [Float]()
         private var sent = 0
-        private var previewed = false
+        private var needsPreview: Bool
 
-        init(id: UUID, output: Blocks.Continuation) throws {
+        init(id: UUID, output: Blocks.Continuation, whisper: Bool, preview: Bool) throws {
+            needsPreview = preview
             self.id = id
             self.output = output
-            segmenter = try PhraseSegmenter(config: PhraseConfig(minAudioSeconds: 0.5).forMethod(.stream))
+            segmenter = try PhraseSegmenter(config: PhraseConfig(minAudioSeconds: 0.5, floorMarginDb: whisper ? 4 : 6).forMethod(.stream))
         }
 
         func push(_ samples: [Float]) throws {
@@ -323,8 +341,8 @@ final class HaasRecording {
 
         private func sendSpeech() throws {
             let audio = segmenter.audio
-            if !previewed {
-                previewed = true
+            if needsPreview {
+                needsPreview = false
                 try emit(Block(id: id, kind: .preview, audio: audio))
             }
             // StreamSession.ready と同じ判定にして、推論できるときだけ送る。

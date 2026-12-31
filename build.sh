@@ -19,7 +19,7 @@ flags=()
 if [[ ${1:-} == --distribution ]]; then
   zsh Scripts/sparkle.sh "$stage/sdk"
   framework="$stage/sdk/Sparkle.xcframework/macos-arm64_x86_64"
-  flags=(-D KOETANE_RELEASE -F "$framework" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+  flags=(-D KOETANE_RELEASE -F "$framework" -framework Sparkle)
   cp "$stage/sdk/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 else
   # 自分用のビルドには更新先や配布用の公開鍵を含めない。
@@ -34,12 +34,19 @@ zsh Scripts/haas-sdk.sh
 zsh Scripts/setup-haas.sh
 sdk=build/haas-sdk14
 resources="$app/Contents/Resources"
-flags+=(-D KOETANE_HAAS -I "$sdk" -L "$sdk" -lHaasCoreML)
+ort=build/onnx-sdk
+flags+=(-D KOETANE_HAAS -I "$sdk" -L "$sdk" -lHaasCoreML -I "$ort/include" -L "$ort/lib" -lonnxruntime
+        -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+mkdir -p "$app/Contents/Frameworks"
+cp -X "$ort/lib/libonnxruntime.1.dylib" "$app/Contents/Frameworks/"
+codesign --force --sign - "$app/Contents/Frameworks/libonnxruntime.1.dylib"
+cp "$ort/LICENSE" "$resources/ONNXRuntime-LICENSE.txt"
+cp "$ort/ThirdPartyNotices.txt" "$resources/ONNXRuntime-ThirdPartyNotices.txt"
 cp "$sdk/LICENSE" "$resources/HaasCoreML-LICENSE.txt"
 cp "$sdk/PrivacyInfo.xcprivacy" "$resources/"
 cp Resources/Haas-NOTICE.txt "$resources/"
 while read -r digest file; do
-  [[ "$file" == Haas-ja-v1.5-int8/* && "$file" != *..* && -f "build/haas-model/$file" ]]
+  [[ "$file" == Haas-ja-v1.5*-int8/* && "$file" != *..* && -f "build/haas-model/$file" ]]
   mkdir -p "$resources/${file:h}"
   cp -X "build/haas-model/$file" "$resources/$file"
   chmod 644 "$resources/$file"
