@@ -163,6 +163,23 @@ struct VoiceSettings: Codable {
         return nil
     }
     var microphoneUID = ""
+    private var gainByModel: [String: Int]?
+
+    func microphoneGain(for model: VoiceModel) -> MicrophoneGain {
+        if let value = gainByModel?[model.rawValue], let gain = MicrophoneGain(rawValue: value) {
+            return gain
+        }
+        #if KOETANE_HAAS
+        if model == .haasWhisper { return .automatic }
+        #endif
+        return .off
+    }
+
+    mutating func setMicrophoneGain(_ gain: MicrophoneGain, for model: VoiceModel) {
+        if gainByModel == nil { gainByModel = [:] }
+        gainByModel?[model.rawValue] = gain.rawValue
+    }
+
     var model = VoiceModel.defaultJapanese.rawValue
     var performanceMode: PerformanceMode?
     var modelBeforeLight: String?

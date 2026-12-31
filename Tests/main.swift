@@ -217,6 +217,12 @@ words.update("次のマイクです。", start: 0, end: 1.1)
 precondition(words.text == "最初の文章です。\n次の文章です。\n最後です。\n次のマイクです。")
 let settings = try JSONDecoder().decode(VoiceSettings.self, from: JSONEncoder().encode(VoiceSettings()))
 precondition(settings.transcriptMode == .full && settings.transcriptMode.lineLimit == nil)
+var gainSettings = settings
+precondition(gainSettings.microphoneGain(for: .appleJapanese) == .off)
+gainSettings.setMicrophoneGain(.plus40, for: .appleJapanese)
+let savedGain = try JSONDecoder().decode(VoiceSettings.self, from: JSONEncoder().encode(gainSettings))
+precondition(savedGain.microphoneGain(for: .appleJapanese) == .plus40)
+precondition(savedGain.microphoneGain(for: .appleEnglish) == .off)
 var older = settings
 older.previewMode = nil
 precondition(older.transcriptMode == .full)

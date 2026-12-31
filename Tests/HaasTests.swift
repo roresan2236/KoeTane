@@ -5,6 +5,30 @@ import AVFoundation
 struct HaasTests {
     static let engine = HaasEngine(idleTimeout: .milliseconds(500))
 
+    static func checkGain() {
+        for interleaved in [true, false] {
+            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000,
+                                       channels: 2, interleaved: interleaved)!
+            let input = silence(format)
+            let samples = input.floatChannelData!
+            samples[0][input.stride] = 0.001
+            samples[1][input.stride] = -0.002
+            var off = MicrophoneAmplifier(.off)
+            precondition(off.process(input) === input)
+            var automatic = MicrophoneAmplifier(.automatic)
+            let quiet = automatic.process(input)
+            precondition(abs(quiet.floatChannelData![0][quiet.stride] - 0.031623) < 0.00001)
+            var manual = MicrophoneAmplifier(.plus40)
+            let loud = manual.process(input)
+            precondition(abs(loud.floatChannelData![1][loud.stride] + 0.2) < 0.00001)
+            precondition(samples[0][input.stride] == 0.001)
+            samples[1][0] = -0.8
+            let limited = manual.process(input)
+            precondition(abs(limited.floatChannelData![1][0] + 0.95) < 0.00001)
+            precondition(limited.floatChannelData![0][0] == 0)
+        }
+    }
+
     static func audio(_ path: String) throws -> [AVAudioPCMBuffer] {
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
         var chunks: [AVAudioPCMBuffer] = []
@@ -19,8 +43,8 @@ struct HaasTests {
     static func silence(_ format: AVAudioFormat) -> AVAudioPCMBuffer {
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(format.sampleRate * 1.25))!
         buffer.frameLength = buffer.frameCapacity
-        for channel in 0..<Int(format.channelCount) {
-            buffer.floatChannelData![channel].initialize(repeating: 0, count: Int(buffer.frameLength))
+        for audio in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+            memset(audio.mData!, 0, Int(audio.mDataByteSize))
         }
         return buffer
     }
@@ -102,6 +126,7 @@ struct HaasTests {
         precondition(!VoiceModel.haasWhisper.usesAppleSpeech)
         precondition(VoiceModel.haasWhisper.title != VoiceModel.haasJapanese.title)
         precondition(VoiceModel.historyTitle(VoiceModel.haasWhisper.rawValue) == VoiceModel.haasWhisper.title)
+        checkGain()
         let one = try audio(CommandLine.arguments[1])
         let two = try audio(CommandLine.arguments[2])
         let blank = silence(one[0].format)
@@ -138,7 +163,9 @@ struct HaasTests {
                 }
             }
         }
-        let quietText = await run([silence(quiet[0].format)] + quiet, vocabulary: ["図書館"], model: .haasWhisper)
+        var automatic = MicrophoneAmplifier(.automatic)
+        let boosted = ([silence(quiet[0].format)] + quiet).map { automatic.process($0) }
+        let quietText = await run(boosted, vocabulary: ["図書館"], model: .haasWhisper)
         precondition(quietText.contains("図書館"))
         let silentWhisper = await run([blank], model: .haasWhisper)
         precondition(silentWhisper.isEmpty)

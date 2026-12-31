@@ -99,6 +99,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
     private let cancel = ShortcutCaptureButton()
     private let history = ShortcutCaptureButton()
     private let microphone = NSPopUpButton()
+    private let gain = NSPopUpButton()
     private let performance = NSPopUpButton()
     private let model = NSPopUpButton()
     #if KOETANE_HAAS
@@ -160,6 +161,9 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             item.target = self
             item.action = #selector(changed)
         }
+        gain.addItems(withTitles: MicrophoneGain.allCases.map(\.title))
+        gain.target = self
+        gain.action = #selector(changeGain)
         performance.addItems(withTitles: PerformanceMode.allCases.map(\.title))
         performance.target = self
         performance.action = #selector(changePerformance)
@@ -216,6 +220,8 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             PreferencesLayout.row(L("マイク", "Microphone"), microphone, refreshMic),
             PreferencesLayout.row(L("パフォーマンス", "Performance"), performance),
             recognitionRow(),
+            PreferencesLayout.row(L("マイクゲイン", "Mic gain"), gain,
+                                  detail: L("認識モデルごとに保存", "Saved per model")),
             PreferencesLayout.row(L("文字とボタン", "Text and controls"), customize)
         ])
     }
@@ -438,6 +444,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
             microphone.addItem(withTitle: L("未接続のマイク", "Disconnected microphone"))
             microphone.selectItem(at: microphone.numberOfItems - 1)
         } else { microphone.selectItem(at: 0) }
+        gain.selectItem(withTitle: settings.microphoneGain(for: settings.liveModel).title)
         performance.selectItem(withTitle: settings.performance.title)
         models = VoiceModel.availableLiveModels
         model.removeAllItems()
@@ -453,6 +460,14 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         clipboard.state = settings.copyToClipboard == false ? .off : .on
         autoPaste.state = settings.autoPaste ? .on : .off
         replacements.state = settings.replacementsEnabled ? .on : .off
+    }
+
+    @objc private func changeGain() {
+        let index = gain.indexOfSelectedItem
+        guard MicrophoneGain.allCases.indices.contains(index) else { return }
+        var settings = store.settings
+        settings.setMicrophoneGain(MicrophoneGain.allCases[index], for: settings.liveModel)
+        if !apply(settings) { refresh() }
     }
 
     @objc private func changePerformance() {
@@ -483,6 +498,7 @@ final class VoicePreferencesView: NSView, ThemeObserver {
         settings.copyToClipboard = clipboard.state == .on
         settings.replacementsEnabled = replacements.state == .on
         guard apply(settings) else { refresh(); return }
+        gain.selectItem(withTitle: settings.microphoneGain(for: settings.liveModel).title)
         refreshPermission()
         if enablingPaste && !InputPermission.canPost { openPermissions() }
     }

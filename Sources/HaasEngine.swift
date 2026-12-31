@@ -253,7 +253,12 @@ final class HaasRecording {
             else { input.finish(throwing: Failure.invalidAudio); return }
             memcpy(target, source, Int(src.mDataByteSize))
         }
-        send(.audio(copy))
+        appendOwned(copy)
+    }
+
+    /// 増幅済みのバッファはタップから独立しているので、そのまま渡せる。
+    func appendOwned(_ buffer: AVAudioPCMBuffer) {
+        send(.audio(buffer))
     }
 
     func reset(phrase: UUID) {

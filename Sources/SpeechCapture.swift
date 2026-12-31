@@ -131,16 +131,86 @@ enum VoiceModel: String, CaseIterable {
     }
 }
 
+enum MicrophoneGain: Int, CaseIterable {
+    case automatic = -1, off = 0, plus5 = 5, plus10 = 10, plus15 = 15, plus20 = 20
+    case plus25 = 25, plus30 = 30, plus35 = 35, plus40 = 40
+
+    var title: String {
+        switch self {
+        case .automatic: return L("自動（最大 +30 dB）", "Auto (up to +30 dB)")
+        case .off: return L("オフ（0 dB）", "Off (0 dB)")
+        default: return "+\(rawValue) dB"
+        }
+    }
+}
+
+/// 全チャンネルに同じ倍率を使い、急な大音量では即座に抑えて約250msかけて戻す。
+struct MicrophoneAmplifier {
+    private let automatic: Bool
+    private let maximum: Float
+    private var previous: Float?
+
+    init(_ gain: MicrophoneGain) {
+        automatic = gain == .automatic
+        maximum = pow(10, Float(automatic ? 30 : gain.rawValue) / 20)
+    }
+
+    private func peak(of input: AVAudioPCMBuffer) -> Float {
+        guard let channels = input.floatChannelData else { return 0 }
+        var peak: Float = 0
+        for channel in 0..<Int(input.format.channelCount) {
+            var value: Float = 0
+            vDSP_maxmgv(channels[channel], vDSP_Stride(input.stride), &value, vDSP_Length(input.frameLength))
+            peak = max(peak, value)
+        }
+        return peak
+    }
+
+    private func targetGain(peak: Float) -> Float {
+        // 自動ではピークを約 −18 dBFS に寄せる。通常の声はそのまま通す。
+        guard automatic, peak > 0 else { return maximum }
+        return min(maximum, max(1, 0.126 / peak))
+    }
+
+    mutating func process(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+        guard maximum > 1, input.frameLength > 0, let source = input.floatChannelData,
+              let output = AVAudioPCMBuffer(pcmFormat: input.format, frameCapacity: input.frameLength),
+              let destination = output.floatChannelData else { return input }
+        output.frameLength = input.frameLength
+        let peak = peak(of: input)
+        let desired = targetGain(peak: peak)
+        let limit = 0.95 / max(peak, 0.000001)
+        let start = min(previous ?? desired, limit)
+        let seconds = Float(input.frameLength) / Float(input.format.sampleRate)
+        let response = desired < start ? Float(0.015) : 0.25
+        let end = min(limit, start + (desired - start) * (1 - exp(-seconds / response)))
+        previous = end
+        var step = (end - start) / Float(input.frameLength)
+        for channel in 0..<Int(input.format.channelCount) {
+            var scale = start
+            vDSP_vrampmul(source[channel], vDSP_Stride(input.stride), &scale, &step,
+                          destination[channel], vDSP_Stride(output.stride), vDSP_Length(input.frameLength))
+        }
+        return output
+    }
+}
+
 /// 音声データを認識要求に渡す。オーディオスレッドとメインスレッドの共有状態を保護する。
 private final class VoiceAudioSink {
     private let lock = NSLock()
-    private var receive: ((AVAudioPCMBuffer) -> Void)?
+    private var receive: ((AVAudioPCMBuffer, Bool) -> Void)?
+    private var amplifier = MicrophoneAmplifier(.off)
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var power: Float = 0
     private var peak: Float?
     private var showsWaveform = false
 
-    init(receive: ((AVAudioPCMBuffer) -> Void)? = nil) { self.receive = receive }
+    init(receive: ((AVAudioPCMBuffer, Bool) -> Void)? = nil) { self.receive = receive }
+
+    func setGain(_ gain: MicrophoneGain) {
+        lock.lock(); defer { lock.unlock() }
+        amplifier = MicrophoneAmplifier(gain)
+    }
 
     func setWaveformVisible(_ visible: Bool) {
         lock.lock(); defer { lock.unlock() }
@@ -155,10 +225,11 @@ private final class VoiceAudioSink {
         previous?.endAudio()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
+    func append(_ input: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
+        let buffer = amplifier.process(input)
         request?.append(buffer)
-        receive?(buffer)
+        receive?(buffer, buffer !== input)
         // Apple の発話区切りには波形を隠していても音量が必要。
         guard showsWaveform || request != nil else { return }
         if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
@@ -263,6 +334,9 @@ final class SpeechCapture {
     init(input: AVAudioEngine) { engine = input }
 
     private var sink = VoiceAudioSink()
+    var microphoneGain: MicrophoneGain = .off {
+        didSet { if oldValue != microphoneGain { sink.setGain(microphoneGain) } }
+    }
     var showsWaveform = true {
         didSet { sink.setWaveformVisible(showsWaveform) }
     }
@@ -380,8 +454,14 @@ final class SpeechCapture {
             else { rotateRequest() }
         }
         #if KOETANE_HAAS
-        if let haas { sink = VoiceAudioSink(receive: haas.append) }
+        if let haas {
+            sink = VoiceAudioSink { buffer, owned in
+                if owned { haas.appendOwned(buffer) }
+                else { haas.append(buffer) }
+            }
+        }
         #endif
+        sink.setGain(microphoneGain)
         sink.setWaveformVisible(showsWaveform)
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [sink] buffer, _ in sink.append(buffer) }
         tapInstalled = true

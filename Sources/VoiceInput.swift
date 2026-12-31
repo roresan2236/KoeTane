@@ -264,6 +264,7 @@ final class VoiceInput: NSObject {
                 new[key] = try register(after, key: key)
             }
             try store.saveSettings(settings)
+            capture?.microphoneGain = settings.microphoneGain(for: recordingModel)
             #if KOETANE_HAAS
             HaasEngine.shared.configure(model: settings.liveModel, mode: settings.performance)
             #endif
@@ -337,6 +338,7 @@ final class VoiceInput: NSObject {
 
     private func startCapture(input: AVAudioEngine, rememberDefault: Bool) {
         let engine = SpeechCapture(input: input)
+        engine.microphoneGain = store.settings.microphoneGain(for: recordingModel)
         capture = engine
         do {
             try store.reloadDictionary()
